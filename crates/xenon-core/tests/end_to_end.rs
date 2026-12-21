@@ -202,6 +202,8 @@ fn system_key_combos_need_opt_in() {
         .send(&ClientMessage::Ping { client_time: 1 })
         .unwrap();
     while !matches!(session.receive().unwrap(), ServerMessage::Pong { .. }) {}
+    drop(session);
+    wait_until(|| engine.state() == EngineState::Waiting);
     let key = |vk, down| InputEvent::Key { vk, down };
     assert_eq!(
         *events.lock().unwrap(),
@@ -231,6 +233,8 @@ fn text_needs_the_feature_and_the_keyboard() {
             .unwrap();
         session.send(&text()).unwrap();
         sync(&mut session);
+        drop(session);
+        wait_until(|| engine.state() == EngineState::Waiting);
         texts.lock().unwrap().clone()
     };
     let open = r#"{"bind":"127.0.0.1","port":0,"discovery":false}"#;
@@ -334,17 +338,22 @@ fn pairs_with_pin_streams_and_resumes() {
     drop(session);
 
     wait_until(|| engine.state() == EngineState::Waiting);
-    wait_until(|| events.lock().unwrap().len() == 4);
+    wait_until(|| events.lock().unwrap().len() == 5);
     let recorded = events.lock().unwrap().clone();
     assert_eq!(
-        recorded[2],
+        recorded[0],
+        InputEvent::MouseMove { x: 0.5, y: 0.25 },
+        "the cursor reaches the tap before the press"
+    );
+    assert_eq!(
+        recorded[3],
         InputEvent::Key {
             vk: 0x11,
             down: true
         }
     );
     assert_eq!(
-        recorded[3],
+        recorded[4],
         InputEvent::Key {
             vk: 0x11,
             down: false
@@ -621,6 +630,12 @@ fn sync(session: &mut Session) {
     });
 }
 
+fn pressed(events: &Mutex<Vec<InputEvent>>, down: bool) -> bool {
+    events.lock().unwrap().iter().any(
+        |event| matches!(event, InputEvent::MouseButton { down: pressed, .. } if *pressed == down),
+    )
+}
+
 fn tap() -> ClientMessage {
     ClientMessage::Pointer {
         action: PointerAction::Down,
@@ -682,21 +697,13 @@ fn companion_stays_connected_across_attach_and_detach() {
         ));
         next_keyframe(&mut session);
         session.send(&tap()).unwrap();
-        sync(&mut session);
-        assert_eq!(events.lock().unwrap().len(), 1, "round {round}");
+        wait_until(|| pressed(&events, true));
 
         engine.detach();
         next_where(&mut session, |message| {
             (message == ServerMessage::StreamActive { active: false }).then_some(())
         });
-        assert!(
-            events
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|event| matches!(event, InputEvent::MouseButton { down: false, .. })),
-            "held buttons are released on detach"
-        );
+        wait_until(|| pressed(&events, false));
         events.lock().unwrap().clear();
         session.send(&tap()).unwrap();
         sync(&mut session);

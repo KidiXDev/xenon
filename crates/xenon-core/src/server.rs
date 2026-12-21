@@ -551,8 +551,6 @@ fn session_loop(
         if shared.stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        // Releases held keys and buttons as soon as the target changes.
-        input.current();
         let mut busy = false;
 
         match connection.read_tls(socket) {
@@ -721,23 +719,17 @@ fn handle_message(
             shared.app.request(id, &body);
         }
         ClientMessage::Text { text } if state.allows(features::TEXT_INPUT) => {
-            if let Some(text) = input::typeable_text(&text, shared.options.keys)
-                && let Some(input) = input.current()
-            {
-                input.text(&text);
+            if let Some(text) = input::typeable_text(&text, shared.options.keys) {
+                input.text(text);
             }
         }
         ClientMessage::KeyCombo { keys } => {
-            if keys.iter().all(|key| shared.options.keys.allows(*key))
-                && let Some(input) = input.current()
-            {
-                input.combo(&keys);
+            if keys.iter().all(|key| shared.options.keys.allows(*key)) {
+                input.combo(keys);
             }
         }
         other => {
-            if let Some(event) = input::from_message(&other, shared.options.keys)
-                && let Some(input) = input.current()
-            {
+            if let Some(event) = input::from_message(&other, shared.options.keys) {
                 input.inject(event);
             }
         }

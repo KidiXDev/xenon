@@ -1,5 +1,7 @@
 use crate::protocol::{ClientMessage, MouseButton, PointerAction};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InputEvent {
@@ -77,23 +79,28 @@ impl InputSlot {
     }
 }
 
+enum Command {
+    Inject(InputEvent),
+    Text(String),
+    Combo(Vec<u16>),
+}
+
+const TARGET_POLL: Duration = Duration::from_millis(100);
+
 /// A session's input, following the slot: held keys are released when the target changes.
 pub struct SessionInput {
-    slot: std::sync::Arc<InputSlot>,
+    commands: Option<std::sync::mpsc::Sender<Command>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+struct Worker {
+    slot: Arc<InputSlot>,
     generation: Option<u64>,
     input: Option<TrackedInput>,
 }
 
-impl SessionInput {
-    pub fn new(slot: std::sync::Arc<InputSlot>) -> Self {
-        Self {
-            slot,
-            generation: None,
-            input: None,
-        }
-    }
-
-    pub fn current(&mut self) -> Option<&mut TrackedInput> {
+impl Worker {
+    fn current(&mut self) -> Option<&mut TrackedInput> {
         let generation = self.slot.generation();
         if self.generation != Some(generation) {
             self.release();
@@ -103,10 +110,82 @@ impl SessionInput {
         self.input.as_mut()
     }
 
-    pub fn release(&mut self) {
+    fn release(&mut self) {
         if let Some(mut input) = self.input.take() {
             input.release_all();
         }
+    }
+
+    fn run(mut self, commands: std::sync::mpsc::Receiver<Command>) {
+        use std::sync::mpsc::RecvTimeoutError;
+        loop {
+            let command = match commands.recv_timeout(TARGET_POLL) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let Some(input) = self.current() else {
+                continue;
+            };
+            match command {
+                Some(Command::Inject(event)) => input.inject(event),
+                Some(Command::Text(text)) => input.text(&text),
+                Some(Command::Combo(keys)) => input.combo(&keys),
+                None => {}
+            }
+        }
+        self.release();
+    }
+}
+
+impl SessionInput {
+    pub fn new(slot: Arc<InputSlot>) -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = Worker {
+            slot,
+            generation: None,
+            input: None,
+        };
+        let worker = std::thread::Builder::new()
+            .name("xenon-input".into())
+            .spawn(move || worker.run(receiver))
+            .map_err(|error| log::error!("input thread did not start: {error}"))
+            .ok();
+        Self {
+            commands: worker.is_some().then_some(sender),
+            worker,
+        }
+    }
+
+    fn send(&self, command: Command) {
+        if let Some(commands) = &self.commands {
+            let _ = commands.send(command);
+        }
+    }
+
+    pub fn inject(&self, event: InputEvent) {
+        self.send(Command::Inject(event));
+    }
+
+    pub fn text(&self, text: String) {
+        self.send(Command::Text(text));
+    }
+
+    pub fn combo(&self, keys: Vec<u16>) {
+        self.send(Command::Combo(keys));
+    }
+
+    pub fn release(&mut self) {
+        self.commands.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for SessionInput {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -219,21 +298,61 @@ pub fn from_message(message: &ClientMessage, keys: KeyPolicy) -> Option<InputEve
     }
 }
 
+pub const CLICK_SETTLE: Duration = Duration::from_millis(16);
+pub const CLICK_HOLD: Duration = Duration::from_millis(50);
+
+pub trait Clock: Send {
+    fn now(&self) -> Instant;
+    fn sleep(&mut self, duration: Duration);
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
 pub struct TrackedInput {
     sink: Box<dyn InputSink>,
+    clock: Box<dyn Clock>,
     keys: HashSet<u16>,
-    buttons: HashSet<MouseButton>,
+    buttons: HashMap<MouseButton, Instant>,
     last_position: (f32, f32),
+    last_move: Option<((f32, f32), Instant)>,
 }
 
 impl TrackedInput {
     pub fn new(sink: Box<dyn InputSink>) -> Self {
+        Self::with_clock(sink, Box::new(SystemClock))
+    }
+
+    pub fn with_clock(sink: Box<dyn InputSink>, clock: Box<dyn Clock>) -> Self {
         Self {
             sink,
+            clock,
             keys: HashSet::new(),
-            buttons: HashSet::new(),
+            buttons: HashMap::new(),
             last_position: (0.5, 0.5),
+            last_move: None,
         }
+    }
+
+    fn wait_until(&mut self, due: Instant) {
+        let now = self.clock.now();
+        if due > now {
+            self.clock.sleep(due - now);
+        }
+    }
+
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.last_move = Some(((x, y), self.clock.now()));
+        self.sink.inject(InputEvent::MouseMove { x, y });
     }
 
     pub fn inject(&mut self, event: InputEvent) {
@@ -246,15 +365,41 @@ impl TrackedInput {
                     return;
                 }
             }
-            InputEvent::MouseButton { button, down, x, y } => {
+            InputEvent::MouseButton {
+                button,
+                down: true,
+                x,
+                y,
+            } => {
                 self.last_position = (x, y);
-                if down {
-                    self.buttons.insert(button);
-                } else if !self.buttons.remove(&button) {
-                    return;
-                }
+                let moved_at = match self.last_move {
+                    Some((position, at)) if position == (x, y) => at,
+                    _ => {
+                        self.move_to(x, y);
+                        self.clock.now()
+                    }
+                };
+                self.wait_until(moved_at + CLICK_SETTLE);
+                self.buttons.insert(button, self.clock.now());
             }
-            InputEvent::MouseMove { x, y } | InputEvent::Scroll { x, y, .. } => {
+            InputEvent::MouseButton {
+                button,
+                down: false,
+                x,
+                y,
+            } => {
+                self.last_position = (x, y);
+                let Some(pressed_at) = self.buttons.remove(&button) else {
+                    return;
+                };
+                self.wait_until(pressed_at + CLICK_HOLD);
+            }
+            InputEvent::MouseMove { x, y } => {
+                self.last_position = (x, y);
+                self.move_to(x, y);
+                return;
+            }
+            InputEvent::Scroll { x, y, .. } => {
                 self.last_position = (x, y);
             }
         }
@@ -282,7 +427,7 @@ impl TrackedInput {
 
     pub fn release_all(&mut self) {
         let (x, y) = self.last_position;
-        let mut buttons: Vec<_> = self.buttons.drain().collect();
+        let mut buttons: Vec<_> = self.buttons.drain().map(|(button, _)| button).collect();
         buttons.sort_by_key(|button| *button as u8);
         for button in buttons {
             self.sink.inject(InputEvent::MouseButton {
@@ -430,7 +575,12 @@ mod tests {
         }
         let events = recorder.0.lock().unwrap().clone();
         assert_eq!(
-            events[2..],
+            events[1],
+            InputEvent::MouseMove { x: 0.3, y: 0.4 },
+            "the cursor moves before the press"
+        );
+        assert_eq!(
+            events[3..],
             [
                 InputEvent::MouseButton {
                     button: MouseButton::Left,
@@ -444,6 +594,168 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(events.len(), 4);
+        assert_eq!(events.len(), 5);
+    }
+
+    #[derive(Clone)]
+    struct FakeClock(Arc<Mutex<Instant>>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Instant {
+            *self.0.lock().unwrap()
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            *self.0.lock().unwrap() += duration;
+        }
+    }
+
+    #[derive(Clone)]
+    struct TimedRecorder(Arc<Mutex<Vec<(InputEvent, Instant)>>>, FakeClock);
+
+    impl InputSink for TimedRecorder {
+        fn inject(&mut self, event: InputEvent) {
+            let now = self.1.now();
+            self.0.lock().unwrap().push((event, now));
+        }
+    }
+
+    fn paced() -> (TrackedInput, TimedRecorder, Instant) {
+        let start = Instant::now();
+        let clock = FakeClock(Arc::new(Mutex::new(start)));
+        let recorder = TimedRecorder(Arc::default(), clock.clone());
+        let input = TrackedInput::with_clock(Box::new(recorder.clone()), Box::new(clock));
+        (input, recorder, start)
+    }
+
+    fn button(down: bool, x: f32, y: f32) -> InputEvent {
+        InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down,
+            x,
+            y,
+        }
+    }
+
+    #[test]
+    fn tap_moves_first_and_holds_the_button() {
+        let (mut input, recorder, start) = paced();
+        input.inject(button(true, 0.2, 0.7));
+        input.inject(button(false, 0.2, 0.7));
+        let events = recorder.0.lock().unwrap().clone();
+        assert_eq!(
+            events.iter().map(|(event, _)| *event).collect::<Vec<_>>(),
+            [
+                InputEvent::MouseMove { x: 0.2, y: 0.7 },
+                button(true, 0.2, 0.7),
+                button(false, 0.2, 0.7),
+            ]
+        );
+        assert_eq!(events[0].1, start);
+        assert_eq!(events[1].1 - events[0].1, CLICK_SETTLE);
+        assert_eq!(events[2].1 - events[1].1, CLICK_HOLD);
+    }
+
+    #[test]
+    fn quick_taps_stay_in_order_and_each_is_held() {
+        let (mut input, recorder, _) = paced();
+        for (x, y) in [(0.1, 0.1), (0.9, 0.9)] {
+            input.inject(button(true, x, y));
+            input.inject(button(false, x, y));
+        }
+        let events = recorder.0.lock().unwrap().clone();
+        let kinds: Vec<_> = events.iter().map(|(event, _)| *event).collect();
+        assert_eq!(
+            kinds,
+            [
+                InputEvent::MouseMove { x: 0.1, y: 0.1 },
+                button(true, 0.1, 0.1),
+                button(false, 0.1, 0.1),
+                InputEvent::MouseMove { x: 0.9, y: 0.9 },
+                button(true, 0.9, 0.9),
+                button(false, 0.9, 0.9),
+            ]
+        );
+        for pair in [(1, 2), (4, 5)] {
+            assert!(events[pair.1].1 - events[pair.0].1 >= CLICK_HOLD);
+        }
+        assert!(events[4].1 - events[3].1 >= CLICK_SETTLE);
+    }
+
+    #[test]
+    fn drag_reuses_the_phone_move_and_does_not_wait_when_held_long() {
+        let (mut input, recorder, _) = paced();
+        input.inject(InputEvent::MouseMove { x: 0.3, y: 0.3 });
+        input.inject(button(true, 0.3, 0.3));
+        for step in 1..=5 {
+            input.inject(InputEvent::MouseMove {
+                x: 0.3 + step as f32 * 0.1,
+                y: 0.3,
+            });
+            input.clock.sleep(Duration::from_millis(20));
+        }
+        input.inject(button(false, 0.8, 0.3));
+        let events = recorder.0.lock().unwrap().clone();
+        assert_eq!(events.len(), 8, "no extra move before the press");
+        assert_eq!(events[1].1 - events[0].1, CLICK_SETTLE);
+        assert_eq!(
+            events[7].1,
+            events[6].1 + Duration::from_millis(20),
+            "a long drag releases without waiting"
+        );
+    }
+
+    #[test]
+    fn session_input_keeps_order_off_thread_and_releases_on_target_change() {
+        let recorder = Recorder::default();
+        let slot = Arc::new(InputSlot::default());
+        let factory =
+            |recorder: Recorder| -> InputFactory { Box::new(move || Box::new(recorder.clone())) };
+        slot.set(Some(factory(recorder.clone())));
+        let mut input = SessionInput::new(slot.clone());
+
+        let queued = Instant::now();
+        input.inject(button(true, 0.5, 0.5));
+        input.inject(button(false, 0.5, 0.5));
+        input.inject(InputEvent::Key {
+            vk: vk::CONTROL,
+            down: true,
+        });
+        assert!(
+            queued.elapsed() < CLICK_SETTLE,
+            "the caller never waits on click timing"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while recorder.0.lock().unwrap().len() < 4 {
+            assert!(Instant::now() < deadline, "input arrives");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            recorder.0.lock().unwrap()[..],
+            [
+                InputEvent::MouseMove { x: 0.5, y: 0.5 },
+                button(true, 0.5, 0.5),
+                button(false, 0.5, 0.5),
+                InputEvent::Key {
+                    vk: vk::CONTROL,
+                    down: true
+                },
+            ]
+        );
+
+        slot.set(Some(factory(Recorder::default())));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while recorder.0.lock().unwrap().len() < 5 {
+            assert!(Instant::now() < deadline, "held Ctrl is released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            recorder.0.lock().unwrap()[4],
+            InputEvent::Key {
+                vk: vk::CONTROL,
+                down: false
+            }
+        );
+        input.release();
     }
 }
