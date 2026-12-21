@@ -2,6 +2,7 @@ mod audio;
 mod capture;
 mod encoder;
 mod inject;
+mod magpie;
 mod scaler;
 pub mod window;
 
@@ -26,6 +27,7 @@ use windows::Win32::System::Com::{
 };
 
 const SOURCE_CHECK: Duration = Duration::from_millis(500);
+const SCALED_FIRST_FRAME: Duration = Duration::from_secs(1);
 const MAX_ENCODE_FAILURES: u32 = 3;
 
 pub struct WindowsBackend;
@@ -110,6 +112,7 @@ impl Backend for WindowsBackend {
 
         threads.push(spawn_capture(
             source,
+            config.follow_magpie,
             slot.clone(),
             hub.clone(),
             stop.clone(),
@@ -157,13 +160,55 @@ impl Backend for WindowsBackend {
     }
 
     fn input_factory(&self, target: Target, config: &StreamConfig) -> InputFactory {
-        let mode = config.input_mode;
-        Box::new(move || Box::new(inject::WindowsInput::new(target, mode)))
+        let (mode, follow_magpie) = (config.input_mode, config.follow_magpie);
+        Box::new(move || Box::new(inject::WindowsInput::new(target, mode, follow_magpie)))
     }
+}
+
+fn wanted_source(game: Source, follow_magpie: bool, given_up: Option<isize>) -> Source {
+    let Source::Window(raw) = game else {
+        return game;
+    };
+    match follow_magpie.then(|| magpie::find(raw)).flatten() {
+        Some(scaling) if Some(scaling) != given_up => Source::Scaled { game: raw, scaling },
+        _ => game,
+    }
+}
+
+struct ActiveCapture {
+    capture: capture::Capture,
+    source: Source,
+    started: Instant,
+}
+
+fn start_capture(
+    source: Source,
+    slot: &Arc<FrameSlot>,
+    hub: &Arc<Hub>,
+    failure: &Failure,
+) -> windows::core::Result<ActiveCapture> {
+    let on_closed = {
+        let (slot, failure) = (slot.clone(), failure.clone());
+        move || {
+            if !matches!(source, Source::Scaled { .. }) {
+                fail(&failure, &slot, source.gone_message().into());
+            }
+        }
+    };
+    let capture = capture::Capture::start(source, slot.clone(), hub.clone(), on_closed)?;
+    if let Source::Scaled { .. } = source {
+        log::info!("streaming Magpie's upscaled picture");
+    }
+    Ok(ActiveCapture {
+        capture,
+        source,
+        started: Instant::now(),
+    })
 }
 
 fn spawn_capture(
     source: Source,
+    follow_magpie: bool,
     slot: Arc<FrameSlot>,
     hub: Arc<Hub>,
     stop: Arc<AtomicBool>,
@@ -179,12 +224,17 @@ fn spawn_capture(
                 let _ = ready_tx.send(Err("screen capture needs Windows 10 1903 or newer".into()));
                 return;
             }
-            let on_closed = {
-                let (slot, failure) = (slot.clone(), failure.clone());
-                move || fail(&failure, &slot, source.gone_message().into())
-            };
-            let capture = match capture::Capture::start(source, slot.clone(), hub, on_closed) {
-                Ok(capture) => capture,
+            let mut given_up = None;
+            let first = wanted_source(source, follow_magpie, given_up);
+            let mut active = match start_capture(first, &slot, &hub, &failure).or_else(|error| {
+                if first == source {
+                    return Err(error);
+                }
+                log::warn!("cannot capture Magpie's picture, streaming the game: {error}");
+                given_up = magpie_window(first);
+                start_capture(source, &slot, &hub, &failure)
+            }) {
+                Ok(active) => active,
                 Err(error) => {
                     let _ = ready_tx.send(Err(format!("screen capture failed: {error}")));
                     return;
@@ -196,9 +246,44 @@ fn spawn_capture(
                     fail(&failure, &slot, source.gone_message().into());
                     break;
                 }
+                if matches!(active.source, Source::Scaled { .. })
+                    && active.capture.frames() == 0
+                    && active.started.elapsed() >= SCALED_FIRST_FRAME
+                {
+                    log::warn!("Magpie's picture gives no frames, streaming the game");
+                    given_up = magpie_window(active.source);
+                }
+                let wanted = wanted_source(source, follow_magpie, given_up);
+                if wanted != active.source {
+                    active.capture.stop();
+                    active = match start_capture(wanted, &slot, &hub, &failure) {
+                        Ok(next) => next,
+                        Err(error) if wanted != source => {
+                            log::warn!(
+                                "cannot capture Magpie's picture, streaming the game: {error}"
+                            );
+                            given_up = magpie_window(wanted);
+                            match start_capture(source, &slot, &hub, &failure) {
+                                Ok(next) => next,
+                                Err(error) => {
+                                    fail(
+                                        &failure,
+                                        &slot,
+                                        format!("screen capture failed: {error}"),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            fail(&failure, &slot, format!("screen capture failed: {error}"));
+                            return;
+                        }
+                    };
+                }
                 std::thread::sleep(SOURCE_CHECK);
             }
-            capture.stop();
+            active.capture.stop();
         })
         .map_err(|error| error.to_string())?;
     match ready_rx.recv() {
@@ -211,6 +296,13 @@ fn spawn_capture(
             let _ = thread.join();
             Err("the capture thread stopped while starting".into())
         }
+    }
+}
+
+fn magpie_window(source: Source) -> Option<isize> {
+    match source {
+        Source::Scaled { scaling, .. } => Some(scaling),
+        _ => None,
     }
 }
 

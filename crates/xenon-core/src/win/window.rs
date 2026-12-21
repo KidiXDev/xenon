@@ -19,6 +19,7 @@ use windows::core::BOOL;
 pub enum Source {
     Window(isize),
     Monitor(isize),
+    Scaled { game: isize, scaling: isize },
 }
 
 impl Source {
@@ -35,19 +36,20 @@ impl Source {
 
     pub fn exists(self) -> bool {
         match self {
-            Self::Window(raw) => is_window(raw),
+            Self::Window(raw) | Self::Scaled { game: raw, .. } => is_window(raw),
             Self::Monitor(raw) => monitor_info(monitor(raw)).is_some(),
         }
     }
 
     pub fn is_minimized(self) -> bool {
-        matches!(self, Self::Window(raw) if is_minimized(raw))
+        matches!(self, Self::Window(raw) | Self::Scaled { game: raw, .. } if is_minimized(raw))
     }
 
     pub fn bounds(self) -> Option<Rect> {
         match self {
             Self::Window(raw) => frame_bounds(raw),
             Self::Monitor(raw) => monitor_rect(raw),
+            Self::Scaled { scaling, .. } => frame_bounds(scaling),
         }
     }
 
@@ -55,12 +57,15 @@ impl Source {
         match self {
             Self::Window(raw) => client_rect(raw),
             Self::Monitor(raw) => monitor_rect(raw),
+            Self::Scaled { game, scaling } => {
+                super::magpie::read(scaling, game).map(|scaled| scaled.dest)
+            }
         }
     }
 
     pub fn gone_message(self) -> &'static str {
         match self {
-            Self::Window(_) => "the game window was closed",
+            Self::Window(_) | Self::Scaled { .. } => "the game window was closed",
             Self::Monitor(_) => "the monitor was disconnected",
         }
     }

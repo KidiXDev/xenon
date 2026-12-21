@@ -3,6 +3,7 @@ use super::window::{self, Source};
 use crate::color::bgra_to_nv12;
 use crate::geometry::{Rect, client_crop, fit_size};
 use crate::hub::{FrameSlot, Hub, Nv12Frame};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -41,6 +42,7 @@ struct FrameState {
     thread_ready: bool,
     slot: Arc<FrameSlot>,
     hub: Arc<Hub>,
+    frames: Arc<AtomicU64>,
 }
 
 enum ScalerState {
@@ -58,6 +60,7 @@ pub struct Capture {
     session: GraphicsCaptureSession,
     frame_token: i64,
     closed_token: i64,
+    frames: Arc<AtomicU64>,
 }
 
 // SAFETY: WinRT capture objects are agile.
@@ -109,7 +112,9 @@ impl Capture {
 
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = match source {
-            Source::Window(raw) => unsafe { interop.CreateForWindow(window::hwnd(raw))? },
+            Source::Window(raw) | Source::Scaled { scaling: raw, .. } => unsafe {
+                interop.CreateForWindow(window::hwnd(raw))?
+            },
             Source::Monitor(raw) => unsafe { interop.CreateForMonitor(window::monitor(raw))? },
         };
         let size = item.Size()?;
@@ -123,6 +128,7 @@ impl Capture {
             log::debug!("cannot hide the capture border: {error}");
         }
 
+        let frames = Arc::new(AtomicU64::new(0));
         let state = Arc::new(Mutex::new(FrameState {
             source,
             device,
@@ -134,6 +140,7 @@ impl Capture {
             thread_ready: false,
             slot,
             hub,
+            frames: frames.clone(),
         }));
         let frame_token = pool.FrameArrived(&TypedEventHandler::<
             Direct3D11CaptureFramePool,
@@ -161,7 +168,12 @@ impl Capture {
             session,
             frame_token,
             closed_token,
+            frames,
         })
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.frames.load(Ordering::Acquire)
     }
 
     pub fn stop(self) {
@@ -223,6 +235,7 @@ impl FrameState {
                 height: target_height,
                 data: nv12,
             });
+            self.frames.fetch_add(1, Ordering::AcqRel);
             return Ok(());
         }
         let staging = self.staging(crop_width, crop_height)?;
@@ -268,6 +281,7 @@ impl FrameState {
             height: crop_height,
             data: nv12,
         });
+        self.frames.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 

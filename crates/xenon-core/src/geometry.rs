@@ -27,6 +27,10 @@ impl Rect {
     pub fn is_empty(&self) -> bool {
         self.width() <= 0 || self.height() <= 0
     }
+
+    pub fn contains(&self, (x, y): (i32, i32)) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
 }
 
 /// Client area in texture pixels, even-sized for NV12.
@@ -83,6 +87,24 @@ pub fn to_client(width: i32, height: i32, x: f32, y: f32) -> (i32, i32) {
 pub fn to_screen(client: Rect, x: f32, y: f32) -> (i32, i32) {
     let (cx, cy) = to_client(client.width(), client.height(), x, y);
     (client.left + cx, client.top + cy)
+}
+
+pub fn magpie_points(src: Rect, dest: Rect, x: f32, y: f32) -> ((i32, i32), (i32, i32)) {
+    let (sx, sy) = to_screen(src, x, y);
+    let inside = |value: i32, low: i32, high: i32| {
+        if high - low > 2 {
+            value.clamp(low + 1, high - 2)
+        } else {
+            value
+        }
+    };
+    (
+        (
+            inside(sx, src.left, src.right),
+            inside(sy, src.top, src.bottom),
+        ),
+        to_screen(dest, x, y),
+    )
 }
 
 pub fn to_absolute(virtual_desktop: Rect, x: i32, y: i32) -> (i32, i32) {
@@ -160,6 +182,33 @@ mod tests {
         assert_eq!(to_screen(client, 1.0, 1.0), (1379, 919));
         assert_eq!(to_screen(client, 0.5, 0.5), (740, 560));
         assert_eq!(to_screen(client, -3.0, 9.0), (100, 919));
+    }
+
+    #[test]
+    fn maps_touch_through_magpie() {
+        let src = Rect::new(108, 131, 908, 731);
+        let fullscreen = Rect::new(240, 0, 1680, 1080);
+        assert_eq!(
+            magpie_points(src, fullscreen, 0.5, 0.5),
+            ((508, 431), (960, 540))
+        );
+        assert_eq!(
+            magpie_points(src, fullscreen, 0.0, 1.0),
+            ((109, 729), (240, 1079)),
+            "game point stays inside the scaled area"
+        );
+
+        let windowed = Rect::new(-25, 16, 1042, 816);
+        let (game, picture) = magpie_points(src, windowed, 0.25, 0.75);
+        assert_eq!(game, (308, 580));
+        assert_eq!(picture, (242, 615));
+        assert!(src.contains(game));
+        assert!(windowed.contains(picture));
+
+        let letterboxed = Rect::new(0, 60, 1920, 1020);
+        let (_, picture) = magpie_points(src, letterboxed, 1.0, 0.0);
+        assert_eq!(picture, (1919, 60), "picture point skips the black bars");
+        assert!(!Rect::new(0, 0, 10, 10).contains((10, 5)));
     }
 
     #[test]

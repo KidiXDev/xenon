@@ -36,6 +36,7 @@ pub struct StreamConfig {
     pub allow_system_keys: bool,
     pub input_mode: InputMode,
     pub hardware_encoder: bool,
+    pub follow_magpie: bool,
 }
 
 impl Default for StreamConfig {
@@ -53,6 +54,7 @@ impl Default for StreamConfig {
             allow_system_keys: false,
             input_mode: InputMode::SendInput,
             hardware_encoder: true,
+            follow_magpie: false,
         }
     }
 }
@@ -173,6 +175,13 @@ mod tests {
         assert_eq!(attached.fps, 30, "unset fields keep the listen value");
         assert_eq!(attached.bitrate_kbps, 8000);
         assert!(!attached.audio);
+        assert!(!attached.follow_magpie, "Magpie following is opt-in");
+        assert!(
+            listen
+                .for_attach(Some(r#"{"followMagpie":true}"#))
+                .unwrap()
+                .follow_magpie
+        );
         assert!(listen.for_attach(Some(r#"{"port":1}"#)).is_err());
         assert!(listen.for_attach(Some(r#"{"fps":0}"#)).is_err());
         assert!(listen.for_attach(Some(r#"{"typo":1}"#)).is_err());

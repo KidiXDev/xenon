@@ -1,3 +1,4 @@
+use super::magpie;
 use super::window::{self, Source};
 use crate::config::InputMode;
 use crate::engine::Target;
@@ -25,20 +26,23 @@ const MK_RBUTTON: usize = 0x0002;
 const MK_MBUTTON: usize = 0x0010;
 
 const FOREGROUND_RETRY: Duration = Duration::from_millis(500);
+const MAGPIE_CAPTURE_WAIT: Duration = Duration::from_millis(50);
 
 pub struct WindowsInput {
     source: Option<Source>,
     mode: InputMode,
+    follow_magpie: bool,
     thread_ready: bool,
     last_focus_try: Option<Instant>,
     held_mk: usize,
 }
 
 impl WindowsInput {
-    pub fn new(target: Target, mode: InputMode) -> Self {
+    pub fn new(target: Target, mode: InputMode, follow_magpie: bool) -> Self {
         Self {
             source: Source::resolve(target).ok(),
             mode,
+            follow_magpie,
             thread_ready: false,
             last_focus_try: None,
             held_mk: 0,
@@ -97,15 +101,39 @@ impl WindowsInput {
         }
     }
 
-    fn move_input(&self, x: f32, y: f32) -> Option<INPUT> {
-        let (px, py) = geometry::to_screen(self.client()?, x, y);
+    fn absolute_move((px, py): (i32, i32)) -> INPUT {
         let (ax, ay) = geometry::to_absolute(window::virtual_desktop(), px, py);
-        Some(Self::mouse(
+        Self::mouse(
             ax,
             ay,
             0,
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        ))
+        )
+    }
+
+    fn magpie(&self) -> Option<magpie::Scaling> {
+        match self.source? {
+            Source::Window(game) if self.follow_magpie => magpie::scaling_for(game),
+            _ => None,
+        }
+    }
+
+    fn move_input(&self, x: f32, y: f32) -> Option<INPUT> {
+        if let Some(scaling) = self.magpie() {
+            let (game, picture) = geometry::magpie_points(scaling.src, scaling.dest, x, y);
+            if !scaling.has_cursor() {
+                Self::send(&[Self::absolute_move(picture)]);
+                if !magpie::wait_for_cursor(game, MAGPIE_CAPTURE_WAIT) {
+                    log::debug!("Magpie did not take the cursor, placing it on the game");
+                }
+            }
+            return Some(Self::absolute_move(game));
+        }
+        Some(Self::absolute_move(geometry::to_screen(
+            self.client()?,
+            x,
+            y,
+        )))
     }
 
     fn send_input(&mut self, event: InputEvent) {
@@ -355,7 +383,8 @@ mod tests {
             )
         }
         .unwrap();
-        let mut input = WindowsInput::new(Target::Hwnd(edit.0 as isize), InputMode::PostMessage);
+        let mut input =
+            WindowsInput::new(Target::Hwnd(edit.0 as isize), InputMode::PostMessage, false);
         input.text("名前はユキ😀!");
         let mut message = MSG::default();
         while unsafe { PeekMessageW(&mut message, Some(edit), 0, 0, PM_REMOVE) }.as_bool() {
