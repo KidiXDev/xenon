@@ -261,6 +261,21 @@ impl Engine {
         }
     }
 
+    pub fn reap(&mut self) {
+        let Some(running) = self.running.as_mut() else {
+            return;
+        };
+        let Some(failure) = running
+            .stream
+            .as_ref()
+            .and_then(|stream| stream.pipeline.failure())
+        else {
+            return;
+        };
+        running.detach();
+        self.last_error = failure;
+    }
+
     /// Stops capturing. The server keeps listening and phones stay connected.
     pub fn detach(&mut self) {
         if let Some(running) = self.running.as_mut() {

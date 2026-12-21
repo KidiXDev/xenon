@@ -80,6 +80,7 @@ pub fn handle(engine: &mut Engine, request: &str) -> Value {
         Ok(request) => request,
         Err(parse) => return error(format!("bad request: {parse}")),
     };
+    engine.reap();
     match request {
         Request::Start {
             hwnd,

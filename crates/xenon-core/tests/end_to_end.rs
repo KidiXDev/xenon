@@ -25,16 +25,20 @@ struct FakeBackend {
     events: Arc<Mutex<Vec<InputEvent>>>,
     texts: Arc<Mutex<Vec<String>>>,
     hub: Arc<Mutex<Option<Arc<Hub>>>>,
+    broken: Arc<AtomicBool>,
 }
 
 struct FakePipeline {
     stop: Arc<AtomicBool>,
+    broken: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Pipeline for FakePipeline {
     fn failure(&self) -> Option<String> {
-        None
+        self.broken
+            .load(Ordering::Acquire)
+            .then(|| "the game window was closed".into())
     }
     fn encoder(&self) -> String {
         "fake".into()
@@ -86,6 +90,7 @@ impl Backend for FakeBackend {
         };
         Ok(Box::new(FakePipeline {
             stop,
+            broken: self.broken.clone(),
             thread: Some(thread),
         }))
     }
@@ -787,4 +792,38 @@ fn app_requests_past_the_cap_are_busy_and_big_replies_interleave_with_video() {
     }
     assert!(chunks >= 16, "{chunks} chunks");
     assert!(video_between > 0, "video kept flowing during the reply");
+}
+
+#[test]
+fn lost_capture_stops_video_and_keeps_the_phone() {
+    let backend = FakeBackend::default();
+    let broken = backend.broken.clone();
+    let (mut engine, address) = listening_engine(backend);
+    let pin = engine.start_pairing(None);
+    let mut session = Phone::companion().connect(address, Some(&pin)).unwrap();
+
+    engine.attach(Target::Hwnd(0x1234), None).unwrap();
+    assert_eq!(
+        session.receive().unwrap(),
+        ServerMessage::StreamActive { active: true }
+    );
+    next_keyframe(&mut session);
+
+    broken.store(true, Ordering::Release);
+    assert_eq!(engine.state(), EngineState::Failed);
+    let info = libxe54::api::handle(&mut engine, r#"{"cmd":"info"}"#);
+    assert_eq!(info["info"]["state"], "listening");
+    assert_eq!(info["info"]["lastError"], "the game window was closed");
+    assert!(info["info"]["target"].is_null());
+    next_where(&mut session, |message| {
+        (message == ServerMessage::StreamActive { active: false }).then_some(())
+    });
+
+    broken.store(false, Ordering::Release);
+    engine.attach(Target::Hwnd(0x5678), None).unwrap();
+    next_where(&mut session, |message| {
+        (message == ServerMessage::StreamActive { active: true }).then_some(())
+    });
+    next_keyframe(&mut session);
+    assert!(engine.info()["client"].is_object(), "still connected");
 }
