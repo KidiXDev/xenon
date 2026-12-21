@@ -1,18 +1,119 @@
+use crate::engine::Target;
 use crate::geometry::Rect;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetClientRect, GetSystemMetrics, GetWindowRect, IsIconic, IsWindow, MONITORINFOF_PRIMARY,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
+use windows::core::BOOL;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Window(isize),
+    Monitor(isize),
+}
+
+impl Source {
+    pub fn resolve(target: Target) -> Result<Self, String> {
+        match target {
+            Target::Hwnd(raw) if is_window(raw) => Ok(Self::Window(raw)),
+            Target::Hwnd(_) => Err("the game window does not exist".into()),
+            Target::Monitor(index) => monitors()
+                .get(index as usize)
+                .map(|monitor| Self::Monitor(monitor.0 as isize))
+                .ok_or_else(|| format!("there is no monitor {index}")),
+        }
+    }
+
+    pub fn exists(self) -> bool {
+        match self {
+            Self::Window(raw) => is_window(raw),
+            Self::Monitor(raw) => monitor_info(monitor(raw)).is_some(),
+        }
+    }
+
+    pub fn is_minimized(self) -> bool {
+        matches!(self, Self::Window(raw) if is_minimized(raw))
+    }
+
+    pub fn bounds(self) -> Option<Rect> {
+        match self {
+            Self::Window(raw) => frame_bounds(raw),
+            Self::Monitor(raw) => monitor_rect(raw),
+        }
+    }
+
+    pub fn area(self) -> Option<Rect> {
+        match self {
+            Self::Window(raw) => client_rect(raw),
+            Self::Monitor(raw) => monitor_rect(raw),
+        }
+    }
+
+    pub fn gone_message(self) -> &'static str {
+        match self {
+            Self::Window(_) => "the game window was closed",
+            Self::Monitor(_) => "the monitor was disconnected",
+        }
+    }
+}
 
 pub fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut core::ffi::c_void)
+}
+
+pub fn monitor(raw: isize) -> HMONITOR {
+    HMONITOR(raw as *mut core::ffi::c_void)
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .as_bool()
+        .then_some(info)
+}
+
+fn monitor_rect(raw: isize) -> Option<Rect> {
+    monitor_info(monitor(raw))
+        .map(|info| rect(info.rcMonitor))
+        .filter(|bounds| !bounds.is_empty())
+}
+
+fn monitors() -> Vec<HMONITOR> {
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        list: LPARAM,
+    ) -> BOOL {
+        unsafe { (*(list.0 as *mut Vec<HMONITOR>)).push(monitor) };
+        BOOL::from(true)
+    }
+    let mut list: Vec<HMONITOR> = Vec::new();
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut list as *mut _ as isize),
+        )
+    };
+    let is_primary = |monitor: &HMONITOR| {
+        monitor_info(*monitor).is_some_and(|info| info.dwFlags & MONITORINFOF_PRIMARY != 0)
+    };
+    list.sort_by_key(|monitor| !is_primary(monitor));
+    list
 }
 
 fn rect(value: RECT) -> Rect {

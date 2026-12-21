@@ -1,6 +1,6 @@
 use libxe54::client::{ClientError, ConnectOptions, Session};
 use libxe54::config::StreamConfig;
-use libxe54::engine::{Backend, Engine, EngineOptions, EngineState, Pipeline};
+use libxe54::engine::{Backend, Engine, EngineOptions, EngineState, Pipeline, Target};
 use libxe54::hub::{Hub, VideoFormat};
 use libxe54::input::{InputEvent, InputFactory, InputSink};
 use libxe54::pairing::MAX_FAILURES;
@@ -53,7 +53,7 @@ impl InputSink for Recorder {
 impl Backend for FakeBackend {
     fn start(
         &self,
-        _target: isize,
+        _target: Target,
         config: &StreamConfig,
         hub: Arc<Hub>,
     ) -> Result<Box<dyn Pipeline>, String> {
@@ -82,7 +82,7 @@ impl Backend for FakeBackend {
         }))
     }
 
-    fn input_factory(&self, _target: isize, _config: &StreamConfig) -> InputFactory {
+    fn input_factory(&self, _target: Target, _config: &StreamConfig) -> InputFactory {
         let events = self.events.clone();
         Box::new(move || Box::new(Recorder(events.clone())))
     }
@@ -140,7 +140,7 @@ fn start_engine(
     let mut engine = Engine::with_backend(Arc::new(backend), EngineOptions { state_dir }).unwrap();
     engine
         .start(
-            0x1234,
+            Target::Hwnd(0x1234),
             Some(r#"{"bind":"127.0.0.1","port":0,"discovery":false}"#),
         )
         .unwrap();
@@ -353,7 +353,7 @@ fn port_in_use_is_reported() {
     let mut engine =
         Engine::with_backend(Arc::new(FakeBackend::default()), EngineOptions::default()).unwrap();
     let config = format!(r#"{{"bind":"127.0.0.1","port":{port},"discovery":false}}"#);
-    let error = engine.start(1, Some(&config)).unwrap_err();
+    let error = engine.start(Target::Hwnd(1), Some(&config)).unwrap_err();
     assert!(error.contains("could not listen"), "{error}");
     assert_eq!(engine.state(), EngineState::Idle);
 }

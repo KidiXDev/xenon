@@ -1,4 +1,4 @@
-use super::window;
+use super::window::{self, Source};
 use crate::color::bgra_to_nv12;
 use crate::geometry::client_crop;
 use crate::hub::{FrameSlot, Nv12Frame};
@@ -29,7 +29,7 @@ const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormali
 const BUFFERS: i32 = 2;
 
 struct FrameState {
-    hwnd: isize,
+    source: Source,
     device: IDirect3DDevice,
     d3d: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -77,7 +77,7 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
 
 impl Capture {
     pub fn start(
-        hwnd: isize,
+        source: Source,
         slot: Arc<FrameSlot>,
         on_closed: impl Fn() + Send + 'static,
     ) -> Result<Self> {
@@ -87,7 +87,10 @@ impl Capture {
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
 
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(window::hwnd(hwnd))? };
+        let item: GraphicsCaptureItem = match source {
+            Source::Window(raw) => unsafe { interop.CreateForWindow(window::hwnd(raw))? },
+            Source::Monitor(raw) => unsafe { interop.CreateForMonitor(window::monitor(raw))? },
+        };
         let size = item.Size()?;
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&device, PIXEL_FORMAT, BUFFERS, size)?;
@@ -100,7 +103,7 @@ impl Capture {
         }
 
         let state = Arc::new(Mutex::new(FrameState {
-            hwnd,
+            source,
             device,
             d3d,
             context,
@@ -162,7 +165,7 @@ impl FrameState {
             pool.Recreate(&self.device, PIXEL_FORMAT, BUFFERS, size)?;
             self.pool_size = size;
         }
-        if window::is_minimized(self.hwnd) {
+        if self.source.is_minimized() {
             return Ok(());
         }
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
@@ -172,10 +175,7 @@ impl FrameState {
         let width = desc.Width.min(size.Width.max(0) as u32);
         let height = desc.Height.min(size.Height.max(0) as u32);
 
-        let (Some(bounds), Some(client)) = (
-            window::frame_bounds(self.hwnd),
-            window::client_rect(self.hwnd),
-        ) else {
+        let (Some(bounds), Some(client)) = (self.source.bounds(), self.source.area()) else {
             return Ok(());
         };
         let Some(crop) = client_crop(bounds, client, width, height) else {

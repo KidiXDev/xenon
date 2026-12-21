@@ -6,22 +6,29 @@ use crate::pairing::{self, PairingWindow, WindowState};
 use crate::server::{AuthState, Server, ServerOptions, ServerStatus};
 use crate::store::{PairedDevice, Store};
 use crate::tls;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Target {
+    Hwnd(isize),
+    Monitor(u32),
+}
+
 pub trait Backend: Send + Sync {
     fn start(
         &self,
-        target: isize,
+        target: Target,
         config: &StreamConfig,
         hub: Arc<Hub>,
     ) -> Result<Box<dyn Pipeline>, String>;
 
-    fn input_factory(&self, target: isize, config: &StreamConfig) -> InputFactory;
+    fn input_factory(&self, target: Target, config: &StreamConfig) -> InputFactory;
 }
 
 pub trait Pipeline: Send {
@@ -66,7 +73,7 @@ impl EngineState {
 }
 
 struct Running {
-    target: isize,
+    target: Target,
     config: StreamConfig,
     hub: Arc<Hub>,
     status: Arc<ServerStatus>,
@@ -133,7 +140,7 @@ impl Engine {
         Err(message)
     }
 
-    pub fn start(&mut self, target: isize, config_json: Option<&str>) -> Result<(), String> {
+    pub fn start(&mut self, target: Target, config_json: Option<&str>) -> Result<(), String> {
         self.stop();
         let config = match StreamConfig::from_json(config_json) {
             Ok(config) => config,
@@ -303,11 +310,11 @@ impl Drop for Engine {
 pub struct UnsupportedBackend;
 
 impl Backend for UnsupportedBackend {
-    fn start(&self, _: isize, _: &StreamConfig, _: Arc<Hub>) -> Result<Box<dyn Pipeline>, String> {
-        Err("window capture is only available on Windows".into())
+    fn start(&self, _: Target, _: &StreamConfig, _: Arc<Hub>) -> Result<Box<dyn Pipeline>, String> {
+        Err("screen capture is only available on Windows".into())
     }
 
-    fn input_factory(&self, _: isize, _: &StreamConfig) -> InputFactory {
+    fn input_factory(&self, _: Target, _: &StreamConfig) -> InputFactory {
         struct Nothing;
         impl crate::input::InputSink for Nothing {
             fn inject(&mut self, _: crate::input::InputEvent) {}

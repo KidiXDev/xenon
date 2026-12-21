@@ -1,5 +1,6 @@
-use super::window;
+use super::window::{self, Source};
 use crate::config::InputMode;
+use crate::engine::Target;
 use crate::geometry::{self, Rect};
 use crate::input::{InputEvent, InputSink};
 use crate::protocol::MouseButton;
@@ -26,7 +27,7 @@ const MK_MBUTTON: usize = 0x0010;
 const FOREGROUND_RETRY: Duration = Duration::from_millis(500);
 
 pub struct WindowsInput {
-    hwnd: isize,
+    source: Option<Source>,
     mode: InputMode,
     thread_ready: bool,
     last_focus_try: Option<Instant>,
@@ -34,9 +35,9 @@ pub struct WindowsInput {
 }
 
 impl WindowsInput {
-    pub fn new(hwnd: isize, mode: InputMode) -> Self {
+    pub fn new(target: Target, mode: InputMode) -> Self {
         Self {
-            hwnd,
+            source: Source::resolve(target).ok(),
             mode,
             thread_ready: false,
             last_focus_try: None,
@@ -45,11 +46,14 @@ impl WindowsInput {
     }
 
     fn client(&self) -> Option<Rect> {
-        window::client_rect(self.hwnd)
+        self.source?.area()
     }
 
     fn focus(&mut self) {
-        let target = window::hwnd(self.hwnd);
+        let Some(Source::Window(raw)) = self.source else {
+            return;
+        };
+        let target = window::hwnd(raw);
         if unsafe { GetForegroundWindow() } == target {
             return;
         }
@@ -61,7 +65,7 @@ impl WindowsInput {
         }
         self.last_focus_try = Some(Instant::now());
         unsafe {
-            if window::is_minimized(self.hwnd) {
+            if window::is_minimized(raw) {
                 let _ = ShowWindow(target, SW_RESTORE);
             }
             if !SetForegroundWindow(target).as_bool() {
@@ -170,9 +174,12 @@ impl WindowsInput {
     }
 
     fn post(&self, message: u32, wparam: usize, lparam: isize) {
+        let Some(Source::Window(raw)) = self.source else {
+            return;
+        };
         let posted = unsafe {
             PostMessageW(
-                Some(window::hwnd(self.hwnd)),
+                Some(window::hwnd(raw)),
                 message,
                 WPARAM(wparam),
                 LPARAM(lparam),
@@ -265,7 +272,7 @@ impl InputSink for WindowsInput {
             window::init_thread_dpi_awareness();
             self.thread_ready = true;
         }
-        if !window::is_window(self.hwnd) {
+        if !self.source.is_some_and(Source::exists) {
             return;
         }
         match self.mode {

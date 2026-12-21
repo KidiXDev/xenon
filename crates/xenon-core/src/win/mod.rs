@@ -4,8 +4,8 @@ mod encoder;
 mod inject;
 pub mod window;
 
-use crate::config::StreamConfig;
-use crate::engine::{Backend, Pipeline};
+use crate::config::{InputMode, StreamConfig};
+use crate::engine::{Backend, Pipeline, Target};
 use crate::hub::{FramePump, FrameSlot, Hub, Next, VideoFormat};
 use crate::input::InputFactory;
 use encoder::{EncoderSpec, H264Encoder};
@@ -14,13 +14,14 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use window::Source;
 use windows::Graphics::Capture::GraphicsCaptureSession;
 use windows::Win32::Media::MediaFoundation::{
     MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
-const WINDOW_CHECK: Duration = Duration::from_millis(500);
+const SOURCE_CHECK: Duration = Duration::from_millis(500);
 const MAX_ENCODE_FAILURES: u32 = 3;
 
 pub struct WindowsBackend;
@@ -77,12 +78,13 @@ impl Pipeline for WindowsPipeline {
 impl Backend for WindowsBackend {
     fn start(
         &self,
-        target: isize,
+        target: Target,
         config: &StreamConfig,
         hub: Arc<Hub>,
     ) -> Result<Box<dyn Pipeline>, String> {
-        if !window::is_window(target) {
-            return Err("the game window does not exist".into());
+        let source = Source::resolve(target)?;
+        if matches!(source, Source::Monitor(_)) && config.input_mode == InputMode::PostMessage {
+            return Err("postMessage input needs a window, use sendInput for a monitor".into());
         }
         let stop = Arc::new(AtomicBool::new(false));
         let slot = Arc::new(FrameSlot::default());
@@ -92,7 +94,7 @@ impl Backend for WindowsBackend {
         let mut threads = Vec::new();
 
         threads.push(spawn_capture(
-            target,
+            source,
             slot.clone(),
             stop.clone(),
             failure.clone(),
@@ -138,14 +140,14 @@ impl Backend for WindowsBackend {
         }))
     }
 
-    fn input_factory(&self, target: isize, config: &StreamConfig) -> InputFactory {
+    fn input_factory(&self, target: Target, config: &StreamConfig) -> InputFactory {
         let mode = config.input_mode;
         Box::new(move || Box::new(inject::WindowsInput::new(target, mode)))
     }
 }
 
 fn spawn_capture(
-    target: isize,
+    source: Source,
     slot: Arc<FrameSlot>,
     stop: Arc<AtomicBool>,
     failure: Failure,
@@ -157,27 +159,27 @@ fn spawn_capture(
             let _com = ComGuard::new();
             window::init_thread_dpi_awareness();
             if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
-                let _ = ready_tx.send(Err("window capture needs Windows 10 1903 or newer".into()));
+                let _ = ready_tx.send(Err("screen capture needs Windows 10 1903 or newer".into()));
                 return;
             }
             let on_closed = {
                 let (slot, failure) = (slot.clone(), failure.clone());
-                move || fail(&failure, &slot, "the game window was closed".into())
+                move || fail(&failure, &slot, source.gone_message().into())
             };
-            let capture = match capture::Capture::start(target, slot.clone(), on_closed) {
+            let capture = match capture::Capture::start(source, slot.clone(), on_closed) {
                 Ok(capture) => capture,
                 Err(error) => {
-                    let _ = ready_tx.send(Err(format!("window capture failed: {error}")));
+                    let _ = ready_tx.send(Err(format!("screen capture failed: {error}")));
                     return;
                 }
             };
             let _ = ready_tx.send(Ok(()));
             while !stop.load(Ordering::Acquire) && !slot.is_closed() {
-                if !window::is_window(target) {
-                    fail(&failure, &slot, "the game window was closed".into());
+                if !source.exists() {
+                    fail(&failure, &slot, source.gone_message().into());
                     break;
                 }
-                std::thread::sleep(WINDOW_CHECK);
+                std::thread::sleep(SOURCE_CHECK);
             }
             capture.stop();
         })

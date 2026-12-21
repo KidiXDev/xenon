@@ -1,4 +1,4 @@
-use crate::engine::Engine;
+use crate::engine::{Engine, Target};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -7,7 +7,10 @@ use std::time::Duration;
 #[serde(tag = "cmd", rename_all = "camelCase")]
 enum Request {
     Start {
-        hwnd: i64,
+        #[serde(default)]
+        hwnd: Option<i64>,
+        #[serde(default)]
+        monitor: Option<u32>,
         #[serde(default)]
         config: Option<Value>,
     },
@@ -42,9 +45,18 @@ pub fn handle(engine: &mut Engine, request: &str) -> Value {
         Err(parse) => return error(format!("bad request: {parse}")),
     };
     match request {
-        Request::Start { hwnd, config } => {
+        Request::Start {
+            hwnd,
+            monitor,
+            config,
+        } => {
+            let target = match (hwnd, monitor) {
+                (Some(hwnd), None) => Target::Hwnd(hwnd as isize),
+                (None, Some(monitor)) => Target::Monitor(monitor),
+                _ => return error("start needs either hwnd or monitor"),
+            };
             let config = config.map(|config| config.to_string());
-            match engine.start(hwnd as isize, config.as_deref()) {
+            match engine.start(target, config.as_deref()) {
                 Ok(()) => ok(json!({ "info": engine.info() })),
                 Err(message) => error(message),
             }
@@ -106,6 +118,17 @@ mod tests {
 
         let start = handle(&mut engine, r#"{"cmd":"start","hwnd":1}"#);
         assert_eq!(start["ok"], false);
+        let monitor = handle(&mut engine, r#"{"cmd":"start","monitor":0}"#);
+        assert!(monitor["error"].as_str().unwrap().contains("capture"));
+        for ambiguous in [
+            r#"{"cmd":"start"}"#,
+            r#"{"cmd":"start","hwnd":1,"monitor":0}"#,
+        ] {
+            assert_eq!(
+                handle(&mut engine, ambiguous)["error"],
+                "start needs either hwnd or monitor"
+            );
+        }
         assert_eq!(
             handle(&mut engine, r#"{"cmd":"listDevices"}"#)["devices"],
             json!([])

@@ -1,7 +1,7 @@
 # Xenon
 
 **Xenon** is a remote play engine for Windows. It captures a single
-application window, encodes it with the GPU, and streams it over an encrypted
+application window or a whole monitor, encodes it with the GPU, and streams it over an encrypted
 connection to a paired device on the local network, while relaying the
 device's touch and keyboard input back to the application.
 
@@ -12,14 +12,15 @@ to be installed.
 
 ## Highlights
 
-- **Window capture**: Windows.Graphics.Capture, cropped on the GPU to the
-  client area. No title bar, borders, cursor or capture outline.
+- **Window or monitor capture**: Windows.Graphics.Capture. Window targets are
+  cropped on the GPU to the client area. No title bar, borders, cursor or capture
+  outline.
 - **Hardware encoding**: H.264 through Media Foundation, using NVENC, AMF or
   Quick Sync when available, with the Windows software encoder as fallback.
   Low-latency CBR, on-demand keyframes, idle when the picture is static.
 - **Audio**: WASAPI loopback of the system mix, streamed as PCM.
 - **Input**: taps, drags, scrolling and a restricted key set, mapped onto the
-  target window via `SendInput` or `PostMessage`.
+  target window or monitor via `SendInput` (or `PostMessage` for windows).
 - **Secure by default**: TLS 1.3, PIN pairing, certificate pinning and
   local-network-only access, with no option to weaken them.
 - **Process isolation**: the engine runs in its own process controlled over
@@ -53,7 +54,7 @@ to be installed.
 | Key theft | The engine's private key is sealed with DPAPI for the current Windows user. |
 | Local control | The control channel is the process's inherited pipes. No port or named pipe is exposed. |
 | Resource exhaustion | Client messages are capped at 4 KiB, concurrent handshakes are limited, every stage has a timeout and discovery replies are rate-limited. |
-| Hostile input | System keys (Windows, Alt, Menu) are blocked and pointer input is clamped to the target window. |
+| Hostile input | System keys (Windows, Alt, Menu) are blocked and pointer input is clamped to the target window or monitor. |
 
 ## Getting started
 
@@ -112,7 +113,7 @@ releases.
 ### Limitations
 
 - Exclusive-fullscreen applications cannot be captured.
-- Frames are encoded at the window's native resolution.
+- Frames are encoded at the window's or monitor's native resolution.
 - Colour conversion to NV12 runs on the CPU.
 - Audio is captured from the full system mix rather than a single application.
 - H.264 only, with one viewer per session.
