@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const STATE_POLL: Duration = Duration::from_millis(250);
+const APP_POLL: Duration = Duration::from_millis(10);
 
 fn emit(out: &Mutex<std::io::Stdout>, value: &Value) {
     let mut out = out.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -53,14 +54,43 @@ fn run() -> Result<(), String> {
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let done = Arc::new(AtomicBool::new(false));
 
+    let connected = Arc::new(AtomicBool::new(false));
+    let relay = {
+        let (engine, out, done, connected) =
+            (engine.clone(), out.clone(), done.clone(), connected.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                std::thread::sleep(if connected.load(Ordering::Acquire) {
+                    APP_POLL
+                } else {
+                    STATE_POLL
+                });
+                let response = engine.call(r#"{"cmd":"takeAppRequests"}"#);
+                for request in response["requests"].as_array().into_iter().flatten() {
+                    emit(
+                        &out,
+                        &json!({
+                            "event": "app",
+                            "request": request["id"],
+                            "client": request["client"],
+                            "body": request["body"],
+                        }),
+                    );
+                }
+            }
+        })
+    };
+
     let watcher = {
-        let (engine, out, done) = (engine.clone(), out.clone(), done.clone());
+        let (engine, out, done, connected) =
+            (engine.clone(), out.clone(), done.clone(), connected.clone());
         std::thread::spawn(move || {
             let mut last = None;
             while !done.load(Ordering::Acquire) {
                 std::thread::sleep(STATE_POLL);
                 let response = engine.call(r#"{"cmd":"info"}"#);
                 let info = &response["info"];
+                connected.store(!info["client"].is_null(), Ordering::Release);
                 let current = summary(info);
                 if last.as_ref() != Some(&current) {
                     if last.is_some() {
@@ -101,6 +131,7 @@ fn run() -> Result<(), String> {
 
     done.store(true, Ordering::Release);
     let _ = watcher.join();
+    let _ = relay.join();
     engine.call(r#"{"cmd":"stop"}"#);
     Ok(())
 }
