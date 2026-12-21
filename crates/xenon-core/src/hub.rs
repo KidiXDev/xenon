@@ -318,9 +318,11 @@ pub struct FramePump {
     keyframe_every: Duration,
     next_due: Instant,
     last_keyframe: Instant,
+    repeats_left: u32,
 }
 
 const POLL: Duration = Duration::from_millis(50);
+const FLUSH_REPEATS: u32 = 4;
 
 impl FramePump {
     pub fn new(
@@ -339,6 +341,7 @@ impl FramePump {
             keyframe_every,
             next_due: now,
             last_keyframe: now,
+            repeats_left: 0,
         }
     }
 
@@ -355,16 +358,28 @@ impl FramePump {
             if now < self.next_due {
                 std::thread::sleep(self.next_due - now);
             }
-            let frame = match self.slot.wait(POLL) {
+            let wait = if self.repeats_left > 0 {
+                self.interval
+            } else {
+                POLL
+            };
+            let (frame, repeat) = match self.slot.wait(wait) {
                 SlotWait::Closed => return Next::Stop,
-                SlotWait::Fresh(frame) => frame,
+                SlotWait::Fresh(frame) => (frame, false),
                 // Static screen: re-encode the last frame for a client that just joined.
-                SlotWait::Timeout(Some(frame)) if self.hub.keyframe_requested() => frame,
+                SlotWait::Timeout(Some(frame)) if self.hub.keyframe_requested() => (frame, false),
+                SlotWait::Timeout(Some(frame)) if self.repeats_left > 0 => (frame, true),
                 SlotWait::Timeout(_) => continue,
             };
             if !self.hub.has_subscriber() {
+                self.repeats_left = 0;
                 continue;
             }
+            self.repeats_left = if repeat {
+                self.repeats_left - 1
+            } else {
+                FLUSH_REPEATS
+            };
             let now = Instant::now();
             let keyframe = self.hub.take_keyframe_request()
                 || now.duration_since(self.last_keyframe) >= self.keyframe_every;
@@ -514,5 +529,43 @@ mod tests {
         }
         slot.close();
         assert!(matches!(pump.wait_next(), Next::Stop));
+    }
+
+    #[test]
+    fn static_keyframe_is_followed_by_flush_repeats_then_nothing() {
+        let slot = Arc::new(FrameSlot::default());
+        let hub = Arc::new(Hub::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut pump = FramePump::new(
+            slot.clone(),
+            hub.clone(),
+            stop.clone(),
+            120,
+            Duration::from_secs(60),
+        );
+        let (tx, _rx) = sync_channel(8);
+        hub.attach(tx);
+        slot.push(frame());
+        let keyframes: Vec<bool> = (0..=FLUSH_REPEATS)
+            .map(|_| match pump.wait_next() {
+                Next::Encode { keyframe, .. } => keyframe,
+                Next::Stop => panic!("stopped"),
+            })
+            .collect();
+        assert!(keyframes[0], "the requested keyframe comes first");
+        assert!(keyframes[1..].iter().all(|keyframe| !keyframe));
+
+        let stopper = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::Release);
+            })
+        };
+        assert!(
+            matches!(pump.wait_next(), Next::Stop),
+            "nothing more on a static screen"
+        );
+        stopper.join().unwrap();
     }
 }
