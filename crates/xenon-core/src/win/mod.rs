@@ -2,8 +2,10 @@ mod audio;
 mod capture;
 mod encoder;
 mod inject;
+mod scaler;
 pub mod window;
 
+use crate::bitrate::AdaptiveBitrate;
 use crate::config::{InputMode, StreamConfig};
 use crate::engine::{Backend, Pipeline, Target};
 use crate::hub::{FramePump, FrameSlot, Hub, Next, VideoFormat};
@@ -19,7 +21,9 @@ use windows::Graphics::Capture::GraphicsCaptureSession;
 use windows::Win32::Media::MediaFoundation::{
     MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize,
+};
 
 const SOURCE_CHECK: Duration = Duration::from_millis(500);
 const MAX_ENCODE_FAILURES: u32 = 3;
@@ -47,6 +51,16 @@ impl Drop for ComGuard {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
     }
+}
+
+/// Capture workers outlive `Close`, so the apartment must outlive the pipeline's threads.
+fn keep_mta_alive() {
+    static MTA: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    MTA.get_or_init(|| {
+        if let Err(error) = unsafe { CoIncrementMTAUsage() } {
+            log::warn!("could not pin the COM apartment: {error}");
+        }
+    });
 }
 
 struct WindowsPipeline {
@@ -82,6 +96,7 @@ impl Backend for WindowsBackend {
         config: &StreamConfig,
         hub: Arc<Hub>,
     ) -> Result<Box<dyn Pipeline>, String> {
+        keep_mta_alive();
         let source = Source::resolve(target)?;
         if matches!(source, Source::Monitor(_)) && config.input_mode == InputMode::PostMessage {
             return Err("postMessage input needs a window, use sendInput for a monitor".into());
@@ -96,6 +111,7 @@ impl Backend for WindowsBackend {
         threads.push(spawn_capture(
             source,
             slot.clone(),
+            hub.clone(),
             stop.clone(),
             failure.clone(),
         )?);
@@ -149,6 +165,7 @@ impl Backend for WindowsBackend {
 fn spawn_capture(
     source: Source,
     slot: Arc<FrameSlot>,
+    hub: Arc<Hub>,
     stop: Arc<AtomicBool>,
     failure: Failure,
 ) -> Result<JoinHandle<()>, String> {
@@ -166,7 +183,7 @@ fn spawn_capture(
                 let (slot, failure) = (slot.clone(), failure.clone());
                 move || fail(&failure, &slot, source.gone_message().into())
             };
-            let capture = match capture::Capture::start(source, slot.clone(), on_closed) {
+            let capture = match capture::Capture::start(source, slot.clone(), hub, on_closed) {
                 Ok(capture) => capture,
                 Err(error) => {
                     let _ = ready_tx.send(Err(format!("screen capture failed: {error}")));
@@ -223,34 +240,58 @@ fn encode_loop(
         Duration::from_secs(config.keyframe_interval_secs.into()),
     );
     let mut try_hardware = config.hardware_encoder;
-    let mut encoder: Option<(H264Encoder, u32, u32)> = None;
+    let mut encoder: Option<(H264Encoder, EncoderSpec)> = None;
+    let mut abr = AdaptiveBitrate::new(config.bitrate_kbps, started);
     let mut packets = Vec::new();
     let mut failures = 0;
 
     while let Next::Encode { frame, keyframe } = pump.wait_next() {
-        let size = (frame.width, frame.height);
-        if encoder.as_ref().map(|(_, w, h)| (*w, *h)) != Some(size) {
+        let settings = hub.settings();
+        let (fps, target_kbps) = config.resolve(settings);
+        let now = Instant::now();
+        abr.set_target(target_kbps, now);
+        let bitrate_kbps = abr.update(hub.take_congestion(), settings.adaptive, now);
+        hub.set_bitrate_kbps(bitrate_kbps);
+
+        let shape = (frame.width, frame.height, fps);
+        if encoder
+            .as_ref()
+            .map(|(_, spec)| (spec.width, spec.height, spec.fps))
+            != Some(shape)
+        {
             encoder = None;
+            pump.set_fps(fps);
             hub.set_video_format(VideoFormat {
                 width: frame.width,
                 height: frame.height,
-                fps: config.fps,
+                fps,
             });
+        }
+        if let Some((active, spec)) = encoder.as_mut()
+            && spec.bitrate_kbps != bitrate_kbps
+        {
+            match active.set_bitrate(bitrate_kbps) {
+                Ok(()) => spec.bitrate_kbps = bitrate_kbps,
+                Err(error) => {
+                    log::info!("reopening the encoder for {bitrate_kbps} kbps: {error}");
+                    encoder = None;
+                }
+            }
         }
         let mut keyframe = keyframe;
         if encoder.is_none() {
             let spec = EncoderSpec {
                 width: frame.width,
                 height: frame.height,
-                fps: config.fps,
-                bitrate_kbps: config.bitrate_kbps,
-                gop_frames: config.fps * config.keyframe_interval_secs,
+                fps,
+                bitrate_kbps,
+                gop_frames: fps * config.keyframe_interval_secs,
                 try_hardware,
             };
             match H264Encoder::open(&spec) {
                 Ok(opened) => {
                     *name.lock().unwrap() = opened.name().to_string();
-                    encoder = Some((opened, frame.width, frame.height));
+                    encoder = Some((opened, spec));
                     keyframe = true;
                 }
                 Err(error) => {
@@ -266,7 +307,7 @@ fn encode_loop(
                 }
             }
         }
-        let (active, _, _) = encoder.as_mut().expect("encoder is open");
+        let (active, _) = encoder.as_mut().expect("encoder is open");
         let elapsed = started.elapsed();
         let pts_100ns = (elapsed.as_nanos() / 100) as i64;
         match active.encode(&frame, pts_100ns, keyframe, &mut packets) {

@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod app;
+pub mod bitrate;
 pub mod capi;
 pub mod client;
 pub mod color;

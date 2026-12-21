@@ -153,6 +153,17 @@ impl H264Encoder {
         &self.name
     }
 
+    /// Changes the bitrate of the running encoder. Fails when the MFT refuses.
+    pub fn set_bitrate(&mut self, kbps: u32) -> Result<()> {
+        let codec = self.codec.as_ref().ok_or_else(|| {
+            Error::new(
+                windows::Win32::Foundation::E_NOINTERFACE,
+                "encoder has no ICodecAPI",
+            )
+        })?;
+        unsafe { codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(kbps * 1000)) }
+    }
+
     fn configure(activate: IMFActivate, name: String, spec: &EncoderSpec) -> Result<Self> {
         let transform: IMFTransform = unsafe { activate.ActivateObject()? };
         let result = Self::setup(&transform, spec);

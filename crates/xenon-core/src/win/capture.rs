@@ -1,7 +1,8 @@
+use super::scaler::Scaler;
 use super::window::{self, Source};
 use crate::color::bgra_to_nv12;
-use crate::geometry::client_crop;
-use crate::hub::{FrameSlot, Nv12Frame};
+use crate::geometry::{Rect, client_crop, fit_size};
+use crate::hub::{FrameSlot, Hub, Nv12Frame};
 use std::sync::{Arc, Mutex};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -13,9 +14,10 @@ use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -35,8 +37,16 @@ struct FrameState {
     context: ID3D11DeviceContext,
     pool_size: SizeInt32,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    scaler: ScalerState,
     thread_ready: bool,
     slot: Arc<FrameSlot>,
+    hub: Arc<Hub>,
+}
+
+enum ScalerState {
+    Untried,
+    Ready(Scaler),
+    Unavailable,
 }
 
 // SAFETY: only used from the capture callback, serialized by the mutex.
@@ -53,7 +63,9 @@ pub struct Capture {
 // SAFETY: WinRT capture objects are agile.
 unsafe impl Send for Capture {}
 
-fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+fn create_device_with(
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device = None;
     let mut context = None;
     unsafe {
@@ -61,7 +73,7 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
             None,
             D3D_DRIVER_TYPE_HARDWARE,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            flags,
             None,
             D3D11_SDK_VERSION,
             Some(&mut device),
@@ -75,10 +87,19 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     ))
 }
 
+fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    create_device_with(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+        .or_else(|error| {
+            log::warn!("no video-capable D3D11 device, scaling stays on the CPU: {error}");
+            create_device_with(D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+        })
+}
+
 impl Capture {
     pub fn start(
         source: Source,
         slot: Arc<FrameSlot>,
+        hub: Arc<Hub>,
         on_closed: impl Fn() + Send + 'static,
     ) -> Result<Self> {
         let (d3d, context) = create_device()?;
@@ -109,8 +130,10 @@ impl Capture {
             context,
             pool_size: size,
             staging: None,
+            scaler: ScalerState::Untried,
             thread_ready: false,
             slot,
+            hub,
         }));
         let frame_token = pool.FrameArrived(&TypedEventHandler::<
             Direct3D11CaptureFramePool,
@@ -182,6 +205,26 @@ impl FrameState {
             return Ok(());
         };
         let (crop_width, crop_height) = (crop.width() as u32, crop.height() as u32);
+        let settings = self.hub.settings();
+        let (target_width, target_height) = fit_size(
+            crop_width,
+            crop_height,
+            settings.max_width.into(),
+            settings.max_height.into(),
+        );
+        if let Some(nv12) = self.gpu_nv12(
+            &texture,
+            (desc.Width, desc.Height),
+            crop,
+            (target_width, target_height),
+        ) {
+            self.slot.push(Nv12Frame {
+                width: target_width,
+                height: target_height,
+                data: nv12,
+            });
+            return Ok(());
+        }
         let staging = self.staging(crop_width, crop_height)?;
         unsafe {
             self.context.CopySubresourceRegion(
@@ -226,6 +269,36 @@ impl FrameState {
             data: nv12,
         });
         Ok(())
+    }
+
+    /// None when the GPU path is unavailable; the caller then converts at native size.
+    fn gpu_nv12(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        texture_size: (u32, u32),
+        crop: Rect,
+        size: (u32, u32),
+    ) -> Option<Vec<u8>> {
+        if matches!(self.scaler, ScalerState::Untried) {
+            self.scaler = match Scaler::new(&self.d3d, &self.context) {
+                Ok(scaler) => ScalerState::Ready(scaler),
+                Err(error) => {
+                    log::warn!("GPU scaling is unavailable, converting on the CPU: {error}");
+                    ScalerState::Unavailable
+                }
+            };
+        }
+        let ScalerState::Ready(scaler) = &mut self.scaler else {
+            return None;
+        };
+        match scaler.convert(texture, texture_size, crop, size) {
+            Ok(nv12) => Some(nv12),
+            Err(error) => {
+                log::warn!("GPU scaling failed, converting on the CPU from now on: {error}");
+                self.scaler = ScalerState::Unavailable;
+                None
+            }
+        }
     }
 
     fn staging(&mut self, width: u32, height: u32) -> Result<ID3D11Texture2D> {

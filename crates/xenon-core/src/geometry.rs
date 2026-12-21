@@ -52,6 +52,23 @@ pub fn client_crop(
     (width >= 2 && height >= 2).then(|| Rect::new(left, top, left + width, top + height))
 }
 
+/// Largest even size that fits `max` (0 = unbounded), keeps the aspect ratio
+/// and never exceeds the source.
+pub fn fit_size(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    let limit = |max: u32, size: u32| {
+        if max == 0 {
+            1.0
+        } else {
+            f64::from(max) / f64::from(size.max(1))
+        }
+    };
+    let scale = limit(max_width, width)
+        .min(limit(max_height, height))
+        .min(1.0);
+    let even = |size: u32| ((f64::from(size) * scale).floor() as u32 & !1).max(2);
+    (even(width), even(height))
+}
+
 pub fn to_client(width: i32, height: i32, x: f32, y: f32) -> (i32, i32) {
     let x = x.clamp(0.0, 1.0);
     let y = y.clamp(0.0, 1.0);
@@ -85,6 +102,30 @@ pub fn to_absolute(virtual_desktop: Rect, x: i32, y: i32) -> (i32, i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fits_within_the_requested_box() {
+        assert_eq!(fit_size(2560, 1440, 1280, 720), (1280, 720));
+        assert_eq!(
+            fit_size(1440, 1080, 1280, 720),
+            (960, 720),
+            "4:3 keeps its shape"
+        );
+        assert_eq!(
+            fit_size(1280, 720, 1920, 1080),
+            (1280, 720),
+            "never upscales"
+        );
+        assert_eq!(
+            fit_size(1920, 1080, 0, 0),
+            (1920, 1080),
+            "zero means native"
+        );
+        assert_eq!(fit_size(1921, 1081, 0, 0), (1920, 1080), "even for NV12");
+        assert_eq!(fit_size(1366, 768, 1280, 720), (1280, 718));
+        assert_eq!(fit_size(1920, 1080, 960, 0), (960, 540), "one bound");
+        assert_eq!(fit_size(1920, 1080, 1, 1), (2, 2));
+    }
 
     #[test]
     fn crops_title_bar_and_borders() {

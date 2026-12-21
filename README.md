@@ -113,8 +113,7 @@ releases.
 ### Limitations
 
 - Exclusive-fullscreen applications cannot be captured.
-- Frames are encoded at the window's or monitor's native resolution.
-- Colour conversion to NV12 runs on the CPU.
+- Scaling and NV12 conversion run on the GPU's video processor. Adapters without one fall back to CPU conversion at native resolution.
 - Audio is captured from the full system mix rather than a single application.
 - H.264 only, with one viewer per session.
 

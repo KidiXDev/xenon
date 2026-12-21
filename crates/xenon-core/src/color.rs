@@ -12,7 +12,7 @@ pub fn bgra_to_nv12(src: &[u8], stride: usize, width: usize, height: usize, dst:
     for row in 0..height {
         let line = &src[row * stride..row * stride + width * 4];
         let out = &mut luma[row * width..(row + 1) * width];
-        for (pixel, y) in line.chunks_exact(4).zip(out.iter_mut()) {
+        for (pixel, y) in line.as_chunks::<4>().0.iter().zip(out.iter_mut()) {
             let (b, g, r) = (
                 i32::from(pixel[0]),
                 i32::from(pixel[1]),
