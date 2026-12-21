@@ -14,13 +14,16 @@ to be installed.
 
 - **Window or monitor capture**: Windows.Graphics.Capture. Window targets are
   cropped on the GPU to the client area. No title bar, borders, cursor or capture
-  outline.
+  outline. A window upscaled by Magpie can be streamed as Magpie's picture.
+- **Static screens**: after a keyframe the last frame is encoded a few more
+  times, so encoders and decoders that hold one frame still show a still picture.
 - **Hardware encoding**: H.264 through Media Foundation, using NVENC, AMF or
   Quick Sync when available, with the Windows software encoder as fallback.
   Low-latency CBR, on-demand keyframes, idle when the picture is static.
 - **Audio**: WASAPI loopback of the system mix, streamed as PCM.
 - **Input**: taps, drags, scrolling, keys and key combos from an allow-list, mapped onto the
-  target window or monitor via `SendInput` (or `PostMessage` for windows).
+  target window or monitor via `SendInput` (or `PostMessage` for windows). Clicks are
+  paced so games that read the mouse once per frame register them.
 - **Secure by default**: TLS 1.3, PIN pairing, certificate pinning and
   local-network-only access, with no option to weaken them.
 - **Process isolation**: the engine runs in its own process controlled over
@@ -75,6 +78,15 @@ cargo build --release
 cargo build
 cargo test
 cargo clippy --all-targets -- -D warnings
+```
+
+The ignored live tests open windows and use the real GPU pipeline. The Magpie test needs
+Python (`py`) and a Magpie.Core build such as pixelift, and it covers the screen while it runs:
+
+```powershell
+cargo test -p xenon-core --test live_capture -- --ignored
+cargo test -p xenon-core --test magpie_live static_window_keyframe_arrives_live -- --ignored
+$env:XENON_PIXELIFT = "C:\path\to\pixelift.dll"; cargo test -p xenon-core --test magpie_live streams_and_taps_through_magpie_live -- --ignored
 ```
 
 ## Usage
