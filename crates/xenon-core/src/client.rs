@@ -1,5 +1,5 @@
 use crate::pairing::ClientPairing;
-use crate::protocol::{self, ClientMessage, Hello, PROTOCOL_VERSION, RejectReason, ServerMessage};
+use crate::protocol::{self, ClientMessage, Hello, RejectReason, ServerMessage};
 use crate::store::Identity;
 use crate::tls;
 use rustls::pki_types::ServerName;
@@ -33,6 +33,7 @@ pub struct Session {
     tls: StreamOwned<ClientConnection, TcpStream>,
     pub engine_fingerprint: String,
     pub server_name: String,
+    pub features: u32,
 }
 
 pub struct ConnectOptions<'a> {
@@ -42,6 +43,8 @@ pub struct ConnectOptions<'a> {
     pub device_name: String,
     pub screen: (u16, u16),
     pub timeout: Duration,
+    pub version: u16,
+    pub features: u32,
 }
 
 impl Session {
@@ -68,20 +71,27 @@ impl Session {
             tls,
             engine_fingerprint,
             server_name: String::new(),
+            features: 0,
         };
         session.send(&ClientMessage::Hello(Hello {
-            version: PROTOCOL_VERSION,
+            version: options.version,
             device_name: options.device_name,
             screen_width: options.screen.0,
             screen_height: options.screen.1,
+            features: options.features,
         }))?;
         match session.receive()? {
-            ServerMessage::Welcome { server_name, .. } => {
+            ServerMessage::Welcome {
+                server_name,
+                features,
+                ..
+            } => {
                 // Without a pin, only PIN pairing can prove who the engine is.
                 if options.pinned_engine.is_none() {
                     return Err(ClientError::EngineNotAuthenticated);
                 }
                 session.server_name = server_name;
+                session.features = features;
                 Ok(session)
             }
             ServerMessage::Reject { reason, message } => {
@@ -131,8 +141,13 @@ impl Session {
 
     fn finish_after_pairing(mut self) -> Result<Self, ClientError> {
         match self.receive()? {
-            ServerMessage::Welcome { server_name, .. } => {
+            ServerMessage::Welcome {
+                server_name,
+                features,
+                ..
+            } => {
                 self.server_name = server_name;
+                self.features = features;
                 Ok(self)
             }
             ServerMessage::Reject { reason, message } => {

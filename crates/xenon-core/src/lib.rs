@@ -1,6 +1,7 @@
 //! Xenon remote play engine.
 
 pub mod api;
+pub mod app;
 pub mod capi;
 pub mod client;
 pub mod color;

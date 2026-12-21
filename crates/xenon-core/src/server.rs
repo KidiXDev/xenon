@@ -1,10 +1,11 @@
+use crate::app::AppChannel;
 use crate::hub::{Hub, Outgoing};
-use crate::input::{self, InputFactory, KeyPolicy, TrackedInput};
+use crate::input::{self, InputSlot, KeyPolicy, SessionInput};
 use crate::netpolicy;
 use crate::pairing::{PIN_DIGITS, PairingWindow, ServerPairing, WindowState};
 use crate::protocol::{
-    self, CODEC_H264, ClientMessage, FrameReader, Hello, MAX_CLIENT_MESSAGE, PROTOCOL_VERSION,
-    RejectReason, ServerMessage, server_type,
+    self, CODEC_H264, ClientMessage, FrameReader, Hello, MAX_CLIENT_MESSAGE, MIN_PROTOCOL_VERSION,
+    PROBE_CHUNK, PROTOCOL_VERSION, RejectReason, ServerMessage, features, server_type,
 };
 use crate::store::{Store, unix_now};
 use crate::tls;
@@ -25,6 +26,52 @@ const ACCEPT_POLL: Duration = Duration::from_millis(50);
 const IDLE_WAIT: Duration = Duration::from_millis(2);
 const MAX_PENDING: usize = 4;
 const QUEUE: usize = 64;
+const MAX_PROBE_BYTES: u32 = 32 * 1024 * 1024;
+const PROBE_COOLDOWN: Duration = Duration::from_secs(10);
+pub const SERVER_FEATURES: u32 =
+    features::STREAM_SETTINGS | features::PROBE | features::APP_CHANNEL | features::TEXT_INPUT;
+
+pub fn negotiate(hello: &Hello) -> u32 {
+    if hello.version >= 3 {
+        hello.features & SERVER_FEATURES
+    } else {
+        0
+    }
+}
+
+struct Probe {
+    remaining: usize,
+    sent: usize,
+    started: Instant,
+}
+
+struct SessionState {
+    features: u32,
+    probe: Option<Probe>,
+    last_probe: Option<Instant>,
+}
+
+impl SessionState {
+    fn allows(&self, feature: u32) -> bool {
+        self.features & feature != 0
+    }
+
+    fn start_probe(&mut self, bytes: u32, now: Instant) -> bool {
+        let cooling = self
+            .last_probe
+            .is_some_and(|last| now.duration_since(last) < PROBE_COOLDOWN);
+        if bytes == 0 || cooling || self.probe.is_some() {
+            return false;
+        }
+        self.last_probe = Some(now);
+        self.probe = Some(Probe {
+            remaining: bytes.min(MAX_PROBE_BYTES) as usize,
+            sent: 0,
+            started: now,
+        });
+        true
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -64,7 +111,8 @@ struct Shared {
     tls: Arc<ServerConfig>,
     auth: Arc<Mutex<AuthState>>,
     hub: Arc<Hub>,
-    inputs: InputFactory,
+    inputs: Arc<InputSlot>,
+    app: Arc<AppChannel>,
     status: Arc<ServerStatus>,
     options: ServerOptions,
     stop: AtomicBool,
@@ -78,12 +126,14 @@ pub struct Server {
 }
 
 impl Server {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         bind: SocketAddr,
         tls: Arc<ServerConfig>,
         auth: Arc<Mutex<AuthState>>,
         hub: Arc<Hub>,
-        inputs: InputFactory,
+        inputs: Arc<InputSlot>,
+        app: Arc<AppChannel>,
         status: Arc<ServerStatus>,
         options: ServerOptions,
     ) -> io::Result<Self> {
@@ -95,6 +145,7 @@ impl Server {
             auth,
             hub,
             inputs,
+            app,
             status,
             options,
             stop: AtomicBool::new(false),
@@ -117,7 +168,7 @@ impl Server {
         self.local_addr
     }
 
-    pub fn stop(mut self) {
+    pub fn stop(&mut self) {
         self.shutdown();
     }
 
@@ -257,11 +308,11 @@ fn session(socket: TcpStream, peer: SocketAddr, shared: &Arc<Shared>) -> io::Res
             ));
         }
     };
-    if hello.version != PROTOCOL_VERSION {
+    if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&hello.version) {
         return Err(reject(
             &mut tls,
             RejectReason::UnsupportedVersion,
-            &format!("this engine speaks protocol {PROTOCOL_VERSION}"),
+            &format!("this engine speaks protocols {MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION}"),
         ));
     }
     if shared.status.client().is_some() {
@@ -300,15 +351,17 @@ fn session(socket: TcpStream, peer: SocketAddr, shared: &Arc<Shared>) -> io::Res
     }
     pending.release();
     log::info!("{} connected from {peer}", hello.device_name);
+    let features = negotiate(&hello);
     let result = send(
         &mut tls,
         &ServerMessage::Welcome {
-            version: PROTOCOL_VERSION,
+            version: hello.version,
             codec: CODEC_H264,
             server_name: shared.options.server_name.clone(),
+            features,
         },
     )
-    .and_then(|()| stream_to_client(tls, shared));
+    .and_then(|()| stream_to_client(tls, shared, features, &client_fp));
     shared.hub.detach();
     *shared.status.client.lock().unwrap() = None;
     log::info!("{peer} disconnected");
@@ -413,32 +466,62 @@ fn pair(tls: &mut Tls, shared: &Shared, client_fp: &str, hello: &Hello) -> io::R
     Ok(())
 }
 
-fn stream_to_client(tls: Tls, shared: &Arc<Shared>) -> io::Result<()> {
+fn say_bye(connection: &mut ServerConnection, reason: &str) {
+    let (ty, payload) = ServerMessage::Bye {
+        reason: reason.into(),
+    }
+    .encode();
+    let _ = protocol::write_frame(&mut connection.writer(), ty, &payload);
+}
+
+fn stream_to_client(
+    tls: Tls,
+    shared: &Arc<Shared>,
+    features: u32,
+    client_fp: &str,
+) -> io::Result<()> {
     let StreamOwned {
         conn: mut connection,
         sock: mut socket,
     } = tls;
     socket.set_nonblocking(true)?;
     connection.set_buffer_limit(None);
+    let state = SessionState {
+        features,
+        probe: None,
+        last_probe: None,
+    };
+    let app_client = state.allows(features::APP_CHANNEL);
     let (tx, rx) = sync_channel::<Outgoing>(QUEUE);
     shared.hub.attach(tx);
-    let mut input = TrackedInput::new((shared.inputs)());
-    let mut frames = FrameReader::new(MAX_CLIENT_MESSAGE);
-    let result = session_loop(
-        &mut connection,
-        &mut socket,
-        &rx,
-        &mut frames,
-        &mut input,
-        shared,
-    );
-    input.release_all();
-    if shared.stop.load(Ordering::Acquire) {
-        let (ty, payload) = ServerMessage::Bye {
-            reason: "stream stopped".into(),
+    let result = if !app_client && !shared.hub.streaming() {
+        // Clients without the app channel only stay while a game streams.
+        say_bye(&mut connection, "waiting for a game");
+        Ok(())
+    } else {
+        if app_client {
+            shared.app.open(client_fp);
         }
-        .encode();
-        let _ = protocol::write_frame(&mut connection.writer(), ty, &payload);
+        let mut input = SessionInput::new(shared.inputs.clone());
+        let mut frames = FrameReader::new(MAX_CLIENT_MESSAGE);
+        let mut state = state;
+        let result = session_loop(
+            &mut connection,
+            &mut socket,
+            &rx,
+            &mut frames,
+            &mut input,
+            &mut state,
+            shared,
+        );
+        input.release();
+        if app_client {
+            shared.app.close();
+        }
+        result
+    };
+    if shared.stop.load(Ordering::Acquire) {
+        say_bye(&mut connection, "stream stopped");
     }
     connection.send_close_notify();
     let _ = socket.set_nonblocking(false);
@@ -457,14 +540,19 @@ fn session_loop(
     socket: &mut TcpStream,
     rx: &Receiver<Outgoing>,
     frames: &mut FrameReader,
-    input: &mut TrackedInput,
+    input: &mut SessionInput,
+    state: &mut SessionState,
     shared: &Shared,
 ) -> io::Result<()> {
+    let app_client = state.allows(features::APP_CHANNEL);
     let mut plain = [0_u8; 4096];
+    let filler = vec![0_u8; PROBE_CHUNK];
     loop {
         if shared.stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        // Releases held keys and buttons as soon as the target changes.
+        input.current();
         let mut busy = false;
 
         match connection.read_tls(socket) {
@@ -483,7 +571,7 @@ fn session_loop(
                     }
                 }
                 while let Some((ty, payload)) = frames.next_frame()? {
-                    if !handle_message(connection, input, shared, ty, &payload)? {
+                    if !handle_message(connection, input, state, shared, ty, &payload)? {
                         return Ok(());
                     }
                 }
@@ -492,18 +580,32 @@ fn session_loop(
             Err(error) => return Err(error),
         }
 
+        if !connection.wants_write() && write_probe(connection, state, &filler, shared)? {
+            busy = true;
+        }
         // Backpressure: a slow client makes the hub skip to the next keyframe.
         if !connection.wants_write() {
             for _ in 0..8 {
                 match rx.try_recv() {
                     Ok(outgoing) => {
-                        write_outgoing(connection, outgoing)?;
+                        if !forward(connection, outgoing, app_client)? {
+                            return Ok(());
+                        }
                         busy = true;
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return Ok(()),
                 }
             }
+        }
+        // App replies only go out when no media is waiting, one chunk at a time.
+        if app_client
+            && !connection.wants_write()
+            && let Some(message) = shared.app.next_message()
+        {
+            let (ty, payload) = message.encode();
+            protocol::write_frame(&mut connection.writer(), ty, &payload)?;
+            busy = true;
         }
         while connection.wants_write() {
             match connection.write_tls(socket) {
@@ -518,7 +620,11 @@ fn session_loop(
                 continue;
             }
             match rx.recv_timeout(IDLE_WAIT) {
-                Ok(outgoing) => write_outgoing(connection, outgoing)?,
+                Ok(outgoing) => {
+                    if !forward(connection, outgoing, app_client)? {
+                        return Ok(());
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
@@ -526,9 +632,57 @@ fn session_loop(
     }
 }
 
+/// Writes one hub message. Returns false when a client without the app channel must leave
+/// because the stream stopped.
+fn forward(
+    connection: &mut ServerConnection,
+    outgoing: Outgoing,
+    app_client: bool,
+) -> io::Result<bool> {
+    match outgoing {
+        Outgoing::Control(ServerMessage::StreamActive { active }) if !app_client => {
+            if !active {
+                say_bye(connection, "stream stopped");
+            }
+            Ok(active)
+        }
+        outgoing => write_outgoing(connection, outgoing).map(|()| true),
+    }
+}
+
+/// Sends the next probe chunk, or the closing `ProbeDone`. Returns whether it wrote.
+fn write_probe(
+    connection: &mut ServerConnection,
+    state: &mut SessionState,
+    filler: &[u8],
+    shared: &Shared,
+) -> io::Result<bool> {
+    let Some(probe) = state.probe.as_mut() else {
+        return Ok(false);
+    };
+    let mut writer = connection.writer();
+    if probe.remaining > 0 {
+        let chunk = probe.remaining.min(filler.len());
+        protocol::write_frame(&mut writer, server_type::PROBE_DATA, &filler[..chunk])?;
+        probe.remaining -= chunk;
+        probe.sent += chunk;
+        return Ok(true);
+    }
+    let (ty, payload) = ServerMessage::ProbeDone {
+        bytes_sent: probe.sent as u32,
+        engine_micros: probe.started.elapsed().as_micros() as u64,
+    }
+    .encode();
+    protocol::write_frame(&mut writer, ty, &payload)?;
+    state.probe = None;
+    shared.hub.set_paused(false);
+    Ok(true)
+}
+
 fn handle_message(
     connection: &mut ServerConnection,
-    input: &mut TrackedInput,
+    input: &mut SessionInput,
+    state: &mut SessionState,
     shared: &Shared,
     ty: u8,
     payload: &[u8],
@@ -555,13 +709,35 @@ fn handle_message(
             .encode();
             protocol::write_frame(&mut connection.writer(), ty, &payload)?;
         }
+        ClientMessage::StreamSettings(settings) if state.allows(features::STREAM_SETTINGS) => {
+            shared.hub.set_settings(settings);
+        }
+        ClientMessage::Probe { bytes } if state.allows(features::PROBE) => {
+            if state.start_probe(bytes, Instant::now()) {
+                shared.hub.set_paused(true);
+            }
+        }
+        ClientMessage::AppRequest { id, body } if state.allows(features::APP_CHANNEL) => {
+            shared.app.request(id, &body);
+        }
+        ClientMessage::Text { text } if state.allows(features::TEXT_INPUT) => {
+            if let Some(text) = input::typeable_text(&text, shared.options.keys)
+                && let Some(input) = input.current()
+            {
+                input.text(&text);
+            }
+        }
         ClientMessage::KeyCombo { keys } => {
-            if keys.iter().all(|key| shared.options.keys.allows(*key)) {
+            if keys.iter().all(|key| shared.options.keys.allows(*key))
+                && let Some(input) = input.current()
+            {
                 input.combo(&keys);
             }
         }
         other => {
-            if let Some(event) = input::from_message(&other, shared.options.keys) {
+            if let Some(event) = input::from_message(&other, shared.options.keys)
+                && let Some(input) = input.current()
+            {
                 input.inject(event);
             }
         }
@@ -620,4 +796,48 @@ fn write_media(
         writer.write_all(&[flags])?;
     }
     writer.write_all(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello(version: u16, features: u32) -> Hello {
+        Hello {
+            version,
+            device_name: "phone".into(),
+            screen_width: 1,
+            screen_height: 1,
+            features,
+        }
+    }
+
+    #[test]
+    fn negotiates_only_known_features_from_v3_clients() {
+        assert_eq!(negotiate(&hello(2, features::PROBE)), 0);
+        assert_eq!(
+            negotiate(&hello(3, features::PROBE | 0x8000)),
+            features::PROBE
+        );
+        assert_eq!(negotiate(&hello(3, u32::MAX)), SERVER_FEATURES);
+    }
+
+    #[test]
+    fn probes_are_capped_and_rate_limited() {
+        let mut state = SessionState {
+            features: SERVER_FEATURES,
+            probe: None,
+            last_probe: None,
+        };
+        let now = Instant::now();
+        assert!(!state.start_probe(0, now));
+        assert!(state.start_probe(u32::MAX, now));
+        assert_eq!(
+            state.probe.as_ref().unwrap().remaining,
+            MAX_PROBE_BYTES as usize
+        );
+        state.probe = None;
+        assert!(!state.start_probe(1024, now + Duration::from_secs(3)));
+        assert!(state.start_probe(1024, now + PROBE_COOLDOWN));
+    }
 }

@@ -1,10 +1,19 @@
 use std::io::{self, Read, Write};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
+pub const MIN_PROTOCOL_VERSION: u16 = 2;
 pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
 pub const MAX_COMBO_KEYS: usize = 8;
 pub const DISCOVERY_PROBE: &[u8] = b"XENON-DISCOVER";
+pub const PROBE_CHUNK: usize = 64 * 1024;
+
+pub mod features {
+    pub const STREAM_SETTINGS: u32 = 1;
+    pub const PROBE: u32 = 2;
+    pub const APP_CHANNEL: u32 = 4;
+    pub const TEXT_INPUT: u32 = 8;
+}
 
 pub mod client_type {
     pub const HELLO: u8 = 0x01;
@@ -17,6 +26,10 @@ pub mod client_type {
     pub const PAIR_REQUEST: u8 = 0x08;
     pub const PAIR_CONFIRM: u8 = 0x09;
     pub const KEY_COMBO: u8 = 0x0A;
+    pub const STREAM_SETTINGS: u8 = 0x0B;
+    pub const PROBE: u8 = 0x0C;
+    pub const APP_REQUEST: u8 = 0x0D;
+    pub const TEXT: u8 = 0x0E;
 }
 
 pub mod server_type {
@@ -31,9 +44,16 @@ pub mod server_type {
     pub const PAIR_REQUIRED: u8 = 0x89;
     pub const PAIR_CHALLENGE: u8 = 0x8A;
     pub const PAIR_CONFIRM: u8 = 0x8B;
+    pub const PROBE_DATA: u8 = 0x8C;
+    pub const PROBE_DONE: u8 = 0x8D;
+    pub const APP_REPLY: u8 = 0x8E;
+    pub const APP_EVENT: u8 = 0x8F;
+    pub const STREAM_ACTIVE: u8 = 0x90;
 }
 
 pub const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
+pub const SETTINGS_FLAG_ADAPTIVE: u8 = 0x01;
+pub const APP_REPLY_FLAG_MORE: u8 = 0x01;
 pub const CODEC_H264: u8 = 1;
 pub const AUDIO_PCM_S16LE: u8 = 1;
 
@@ -70,6 +90,17 @@ pub struct Hello {
     pub device_name: String,
     pub screen_width: u16,
     pub screen_height: u16,
+    pub features: u32,
+}
+
+/// Zero in a field means "use the host's start config".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamSettings {
+    pub max_width: u16,
+    pub max_height: u16,
+    pub fps: u8,
+    pub bitrate_kbps: u32,
+    pub adaptive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +137,17 @@ pub enum ClientMessage {
     PairConfirm {
         mac: Vec<u8>,
     },
+    StreamSettings(StreamSettings),
+    Probe {
+        bytes: u32,
+    },
+    AppRequest {
+        id: u32,
+        body: Vec<u8>,
+    },
+    Text {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +156,7 @@ pub enum ServerMessage {
         version: u16,
         codec: u8,
         server_name: String,
+        features: u32,
     },
     Reject {
         reason: RejectReason,
@@ -154,6 +197,24 @@ pub enum ServerMessage {
     },
     PairConfirm {
         mac: Vec<u8>,
+    },
+    ProbeData {
+        data: Vec<u8>,
+    },
+    ProbeDone {
+        bytes_sent: u32,
+        engine_micros: u64,
+    },
+    AppReply {
+        id: u32,
+        more: bool,
+        chunk: Vec<u8>,
+    },
+    AppEvent {
+        body: Vec<u8>,
+    },
+    StreamActive {
+        active: bool,
     },
 }
 
@@ -377,12 +438,20 @@ impl ClientMessage {
         use client_type::*;
         let mut input = In(payload);
         Ok(match ty {
-            HELLO => Self::Hello(Hello {
-                version: input.u16()?,
-                device_name: input.str()?,
-                screen_width: input.u16()?,
-                screen_height: input.u16()?,
-            }),
+            HELLO => {
+                let version = input.u16()?;
+                let device_name = input.str()?;
+                let screen_width = input.u16()?;
+                let screen_height = input.u16()?;
+                let features = if version >= 3 { input.u32()? } else { 0 };
+                Self::Hello(Hello {
+                    version,
+                    device_name,
+                    screen_width,
+                    screen_height,
+                    features,
+                })
+            }
             POINTER => Self::Pointer {
                 action: pointer_action(input.u8()?)?,
                 button: mouse_button(input.u8()?)?,
@@ -419,6 +488,21 @@ impl ClientMessage {
             PAIR_CONFIRM => Self::PairConfirm {
                 mac: input.bytes16()?,
             },
+            STREAM_SETTINGS => Self::StreamSettings(StreamSettings {
+                max_width: input.u16()?,
+                max_height: input.u16()?,
+                fps: input.u8()?,
+                bitrate_kbps: input.u32()?,
+                adaptive: input.u8()? & SETTINGS_FLAG_ADAPTIVE != 0,
+            }),
+            PROBE => Self::Probe {
+                bytes: input.u32()?,
+            },
+            APP_REQUEST => Self::AppRequest {
+                id: input.u32()?,
+                body: input.rest(),
+            },
+            TEXT => Self::Text { text: input.str()? },
             other => return Err(ProtocolError::UnknownType(other)),
         })
     }
@@ -432,6 +516,9 @@ impl ClientMessage {
                     .str(&hello.device_name)
                     .u16(hello.screen_width)
                     .u16(hello.screen_height);
+                if hello.version >= 3 {
+                    out.u32(hello.features);
+                }
                 HELLO
             }
             Self::Pointer {
@@ -473,6 +560,31 @@ impl ClientMessage {
                 out.bytes16(mac);
                 PAIR_CONFIRM
             }
+            Self::StreamSettings(settings) => {
+                let flags = if settings.adaptive {
+                    SETTINGS_FLAG_ADAPTIVE
+                } else {
+                    0
+                };
+                out.u16(settings.max_width)
+                    .u16(settings.max_height)
+                    .u8(settings.fps)
+                    .u32(settings.bitrate_kbps)
+                    .u8(flags);
+                STREAM_SETTINGS
+            }
+            Self::Probe { bytes } => {
+                out.u32(*bytes);
+                PROBE
+            }
+            Self::AppRequest { id, body } => {
+                out.u32(*id).bytes(body);
+                APP_REQUEST
+            }
+            Self::Text { text } => {
+                out.str(text);
+                TEXT
+            }
         };
         (ty, out.0)
     }
@@ -487,8 +599,12 @@ impl ServerMessage {
                 version,
                 codec,
                 server_name,
+                features,
             } => {
                 out.u16(*version).u8(*codec).str(server_name);
+                if *version >= 3 {
+                    out.u32(*features);
+                }
                 WELCOME
             }
             Self::Reject { reason, message } => {
@@ -547,6 +663,30 @@ impl ServerMessage {
                 out.bytes16(mac);
                 PAIR_CONFIRM
             }
+            Self::ProbeData { data } => {
+                out.bytes(data);
+                PROBE_DATA
+            }
+            Self::ProbeDone {
+                bytes_sent,
+                engine_micros,
+            } => {
+                out.u32(*bytes_sent).u64(*engine_micros);
+                PROBE_DONE
+            }
+            Self::AppReply { id, more, chunk } => {
+                let flags = if *more { APP_REPLY_FLAG_MORE } else { 0 };
+                out.u32(*id).u8(flags).bytes(chunk);
+                APP_REPLY
+            }
+            Self::AppEvent { body } => {
+                out.bytes(body);
+                APP_EVENT
+            }
+            Self::StreamActive { active } => {
+                out.u8(u8::from(*active));
+                STREAM_ACTIVE
+            }
         };
         (ty, out.0)
     }
@@ -555,11 +695,18 @@ impl ServerMessage {
         use server_type::*;
         let mut input = In(payload);
         Ok(match ty {
-            WELCOME => Self::Welcome {
-                version: input.u16()?,
-                codec: input.u8()?,
-                server_name: input.str()?,
-            },
+            WELCOME => {
+                let version = input.u16()?;
+                let codec = input.u8()?;
+                let server_name = input.str()?;
+                let features = if version >= 3 { input.u32()? } else { 0 };
+                Self::Welcome {
+                    version,
+                    codec,
+                    server_name,
+                    features,
+                }
+            }
             REJECT => Self::Reject {
                 reason: reject_reason(input.u8()?)?,
                 message: input.str()?,
@@ -600,163 +747,24 @@ impl ServerMessage {
             PAIR_CONFIRM => Self::PairConfirm {
                 mac: input.bytes16()?,
             },
+            PROBE_DATA => Self::ProbeData { data: input.rest() },
+            PROBE_DONE => Self::ProbeDone {
+                bytes_sent: input.u32()?,
+                engine_micros: input.u64()?,
+            },
+            APP_REPLY => Self::AppReply {
+                id: input.u32()?,
+                more: input.u8()? & APP_REPLY_FLAG_MORE != 0,
+                chunk: input.rest(),
+            },
+            APP_EVENT => Self::AppEvent { body: input.rest() },
+            STREAM_ACTIVE => Self::StreamActive {
+                active: input.u8()? != 0,
+            },
             other => return Err(ProtocolError::UnknownType(other)),
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn round_trip_client(message: ClientMessage) {
-        let (ty, payload) = message.encode();
-        let mut wire = Vec::new();
-        write_frame(&mut wire, ty, &payload).unwrap();
-        let (ty, payload) = read_frame(&mut wire.as_slice()).unwrap();
-        assert_eq!(ClientMessage::decode(ty, &payload).unwrap(), message);
-    }
-
-    #[test]
-    fn client_messages_round_trip() {
-        round_trip_client(ClientMessage::Hello(Hello {
-            version: PROTOCOL_VERSION,
-            device_name: "Pixel 8".into(),
-            screen_width: 2400,
-            screen_height: 1080,
-        }));
-        round_trip_client(ClientMessage::Pointer {
-            action: PointerAction::Down,
-            button: MouseButton::Right,
-            x: 0.25,
-            y: 0.75,
-        });
-        round_trip_client(ClientMessage::Scroll {
-            dx: 0,
-            dy: -240,
-            x: 0.5,
-            y: 0.5,
-        });
-        round_trip_client(ClientMessage::Key {
-            vk: 0x0D,
-            down: true,
-        });
-        round_trip_client(ClientMessage::KeyCombo {
-            keys: vec![0x11, 0x10, 0x1B],
-        });
-        for count in [0_u8, 9] {
-            let mut payload = vec![count];
-            payload.resize(1 + 2 * usize::from(count), 0);
-            assert!(ClientMessage::decode(client_type::KEY_COMBO, &payload).is_err());
-        }
-        round_trip_client(ClientMessage::RequestKeyframe);
-        round_trip_client(ClientMessage::Ping { client_time: 42 });
-        round_trip_client(ClientMessage::Bye);
-        round_trip_client(ClientMessage::PairRequest {
-            message: vec![1; 33],
-        });
-        round_trip_client(ClientMessage::PairConfirm { mac: vec![2; 32] });
-    }
-
-    #[test]
-    fn server_messages_round_trip() {
-        for message in [
-            ServerMessage::Welcome {
-                version: 1,
-                codec: CODEC_H264,
-                server_name: "DESKTOP".into(),
-            },
-            ServerMessage::Reject {
-                reason: RejectReason::PairingFailed,
-                message: "nope".into(),
-            },
-            ServerMessage::VideoFrame {
-                pts_us: 1000,
-                flags: VIDEO_FLAG_KEYFRAME,
-                data: vec![0, 0, 0, 1, 0x65, 1, 2],
-            },
-            ServerMessage::VideoFormat {
-                width: 1280,
-                height: 720,
-                fps: 60,
-            },
-            ServerMessage::Pong {
-                client_time: 1,
-                server_time: 2,
-            },
-            ServerMessage::AudioFrame {
-                pts_us: 5,
-                data: vec![1, 2, 3, 4],
-            },
-            ServerMessage::AudioFormat {
-                encoding: AUDIO_PCM_S16LE,
-                sample_rate: 48_000,
-                channels: 2,
-            },
-            ServerMessage::Bye {
-                reason: "stopped".into(),
-            },
-            ServerMessage::PairRequired {
-                digits: 6,
-                seconds_left: 90,
-            },
-            ServerMessage::PairChallenge {
-                message: vec![3; 33],
-            },
-            ServerMessage::PairConfirm { mac: vec![4; 32] },
-        ] {
-            let (ty, payload) = message.encode();
-            assert_eq!(ServerMessage::decode(ty, &payload).unwrap(), message);
-        }
-    }
-
-    #[test]
-    fn frame_reader_handles_split_and_joined_frames() {
-        let mut wire = Vec::new();
-        for message in [ClientMessage::Ping { client_time: 1 }, ClientMessage::Bye] {
-            let (ty, payload) = message.encode();
-            write_frame(&mut wire, ty, &payload).unwrap();
-        }
-        let mut reader = FrameReader::new(MAX_CLIENT_MESSAGE);
-        reader.push(&wire[..3]);
-        assert_eq!(reader.next_frame(), Ok(None));
-        reader.push(&wire[3..]);
-        let (ty, payload) = reader.next_frame().unwrap().unwrap();
-        assert_eq!(
-            ClientMessage::decode(ty, &payload).unwrap(),
-            ClientMessage::Ping { client_time: 1 }
-        );
-        assert_eq!(reader.next_frame().unwrap().unwrap().0, client_type::BYE);
-        assert_eq!(reader.next_frame(), Ok(None));
-
-        let mut hostile = FrameReader::new(MAX_CLIENT_MESSAGE);
-        hostile.push(&(MAX_CLIENT_MESSAGE as u32 + 1).to_be_bytes());
-        hostile.push(&[1]);
-        assert!(hostile.next_frame().is_err());
-    }
-
-    #[test]
-    fn rejects_bad_input() {
-        assert_eq!(
-            ClientMessage::decode(client_type::POINTER, &[9, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-            Err(ProtocolError::BadValue("pointer action"))
-        );
-        assert_eq!(
-            ClientMessage::decode(client_type::KEY, &[0]),
-            Err(ProtocolError::Truncated)
-        );
-        assert_eq!(
-            ClientMessage::decode(0x7f, &[]),
-            Err(ProtocolError::UnknownType(0x7f))
-        );
-        let nan = f32::NAN.to_be_bytes();
-        let mut payload = vec![0, 0];
-        payload.extend_from_slice(&nan);
-        payload.extend_from_slice(&nan);
-        assert!(ClientMessage::decode(client_type::POINTER, &payload).is_err());
-
-        let huge = ((MAX_MESSAGE + 1) as u32).to_be_bytes();
-        let wire = [huge[0], huge[1], huge[2], huge[3], 1];
-        assert!(read_frame(&mut wire.as_slice()).is_err());
-    }
-}
+mod tests;

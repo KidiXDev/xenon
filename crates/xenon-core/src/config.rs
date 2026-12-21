@@ -1,6 +1,17 @@
+use crate::protocol::StreamSettings;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PORT: u16 = 48010;
+
+/// Fields fixed while the server listens. `attach` can change every other field.
+const LISTEN_FIELDS: [&str; 6] = [
+    "bind",
+    "port",
+    "serverName",
+    "discovery",
+    "allowKeyboard",
+    "allowSystemKeys",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -53,11 +64,47 @@ fn default_server_name() -> String {
 }
 
 impl StreamConfig {
+    /// The phone's fps and bitrate, clamped to the valid range; zero keeps this config's value.
+    pub fn resolve(&self, settings: StreamSettings) -> (u32, u32) {
+        let fps = match settings.fps {
+            0 => self.fps,
+            fps => u32::from(fps).clamp(1, 120),
+        };
+        let bitrate = match settings.bitrate_kbps {
+            0 => self.bitrate_kbps,
+            kbps => kbps.clamp(500, 100_000),
+        };
+        (fps, bitrate)
+    }
+
     pub fn from_json(json: Option<&str>) -> Result<Self, String> {
         let config: Self = match json.map(str::trim).filter(|json| !json.is_empty()) {
             Some(json) => serde_json::from_str(json).map_err(|error| error.to_string())?,
             None => Self::default(),
         };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// This listen config with the attach-time fields from `json` laid over it.
+    pub fn for_attach(&self, json: Option<&str>) -> Result<Self, String> {
+        let Some(json) = json.map(str::trim).filter(|json| !json.is_empty()) else {
+            return Ok(self.clone());
+        };
+        let overrides: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(json).map_err(|error| error.to_string())?;
+        if let Some(field) = overrides
+            .keys()
+            .find(|key| LISTEN_FIELDS.contains(&key.as_str()))
+        {
+            return Err(format!("{field} is set by listen, not attach"));
+        }
+        let mut merged = serde_json::to_value(self).map_err(|error| error.to_string())?;
+        merged
+            .as_object_mut()
+            .expect("config is an object")
+            .extend(overrides);
+        let config: Self = serde_json::from_value(merged).map_err(|error| error.to_string())?;
         config.validate()?;
         Ok(config)
     }
@@ -95,6 +142,40 @@ mod tests {
         assert_eq!(config.port, DEFAULT_PORT);
         assert_eq!(StreamConfig::from_json(None).unwrap().fps, 60);
         assert_eq!(StreamConfig::from_json(Some("  ")).unwrap().fps, 60);
+    }
+
+    #[test]
+    fn resolves_phone_settings_within_bounds() {
+        let config = StreamConfig::default();
+        assert_eq!(config.resolve(StreamSettings::default()), (60, 12_000));
+        let phone = StreamSettings {
+            fps: 30,
+            bitrate_kbps: 6_000,
+            ..StreamSettings::default()
+        };
+        assert_eq!(config.resolve(phone), (30, 6_000));
+        let wild = StreamSettings {
+            fps: 255,
+            bitrate_kbps: 10,
+            ..StreamSettings::default()
+        };
+        assert_eq!(config.resolve(wild), (120, 500));
+    }
+
+    #[test]
+    fn attach_overrides_only_stream_fields() {
+        let listen = StreamConfig::from_json(Some(r#"{"port":5000,"fps":30}"#)).unwrap();
+        assert_eq!(listen.for_attach(None).unwrap(), listen);
+        let attached = listen
+            .for_attach(Some(r#"{"bitrateKbps":8000,"audio":false}"#))
+            .unwrap();
+        assert_eq!(attached.port, 5000);
+        assert_eq!(attached.fps, 30, "unset fields keep the listen value");
+        assert_eq!(attached.bitrate_kbps, 8000);
+        assert!(!attached.audio);
+        assert!(listen.for_attach(Some(r#"{"port":1}"#)).is_err());
+        assert!(listen.for_attach(Some(r#"{"fps":0}"#)).is_err());
+        assert!(listen.for_attach(Some(r#"{"typo":1}"#)).is_err());
     }
 
     #[test]

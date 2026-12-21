@@ -15,6 +15,27 @@ enum Request {
         config: Option<Value>,
     },
     Stop,
+    Listen {
+        #[serde(default)]
+        config: Option<Value>,
+    },
+    Attach {
+        #[serde(default)]
+        hwnd: Option<i64>,
+        #[serde(default)]
+        monitor: Option<u32>,
+        #[serde(default)]
+        config: Option<Value>,
+    },
+    Detach,
+    TakeAppRequests,
+    AppReply {
+        request: u32,
+        body: Value,
+    },
+    AppEvent {
+        body: Value,
+    },
     Info,
     StartPairing {
         #[serde(default, rename = "ttlSecs")]
@@ -39,6 +60,21 @@ fn error(message: impl Into<String>) -> Value {
     json!({ "ok": false, "error": message.into() })
 }
 
+fn target(hwnd: Option<i64>, monitor: Option<u32>) -> Option<Target> {
+    match (hwnd, monitor) {
+        (Some(hwnd), None) => Some(Target::Hwnd(hwnd as isize)),
+        (None, Some(monitor)) => Some(Target::Monitor(monitor)),
+        _ => None,
+    }
+}
+
+fn outcome(engine: &Engine, result: Result<(), String>) -> Value {
+    match result {
+        Ok(()) => ok(json!({ "info": engine.info() })),
+        Err(message) => error(message),
+    }
+}
+
 pub fn handle(engine: &mut Engine, request: &str) -> Value {
     let request: Request = match serde_json::from_str(request) {
         Ok(request) => request,
@@ -50,21 +86,43 @@ pub fn handle(engine: &mut Engine, request: &str) -> Value {
             monitor,
             config,
         } => {
-            let target = match (hwnd, monitor) {
-                (Some(hwnd), None) => Target::Hwnd(hwnd as isize),
-                (None, Some(monitor)) => Target::Monitor(monitor),
-                _ => return error("start needs either hwnd or monitor"),
+            let Some(target) = target(hwnd, monitor) else {
+                return error("start needs either hwnd or monitor");
             };
             let config = config.map(|config| config.to_string());
-            match engine.start(target, config.as_deref()) {
-                Ok(()) => ok(json!({ "info": engine.info() })),
-                Err(message) => error(message),
-            }
+            let result = engine.start(target, config.as_deref());
+            outcome(engine, result)
         }
         Request::Stop => {
             engine.stop();
             ok(json!({ "info": engine.info() }))
         }
+        Request::Listen { config } => {
+            let config = config.map(|config| config.to_string());
+            let result = engine.listen(config.as_deref());
+            outcome(engine, result)
+        }
+        Request::Attach {
+            hwnd,
+            monitor,
+            config,
+        } => {
+            let Some(target) = target(hwnd, monitor) else {
+                return error("attach needs either hwnd or monitor");
+            };
+            let config = config.map(|config| config.to_string());
+            let result = engine.attach(target, config.as_deref());
+            outcome(engine, result)
+        }
+        Request::Detach => {
+            engine.detach();
+            ok(json!({ "info": engine.info() }))
+        }
+        Request::TakeAppRequests => ok(json!({ "requests": engine.app().take_requests() })),
+        Request::AppReply { request, body } => {
+            ok(json!({ "delivered": engine.app().reply(request, &body) }))
+        }
+        Request::AppEvent { body } => ok(json!({ "delivered": engine.app().event(&body) })),
         Request::Info => ok(json!({ "info": engine.info() })),
         Request::StartPairing { ttl_secs } => {
             let pin = engine.start_pairing(ttl_secs.map(Duration::from_secs));
@@ -115,6 +173,29 @@ mod tests {
             handle(&mut engine, r#"{"cmd":"info"}"#)["info"]["pairing"]["active"],
             false
         );
+
+        assert_eq!(
+            handle(&mut engine, r#"{"cmd":"attach","monitor":0}"#)["error"],
+            "attach needs listen first"
+        );
+        let listen = handle(
+            &mut engine,
+            r#"{"cmd":"listen","config":{"port":0,"discovery":false}}"#,
+        );
+        assert_eq!(listen["info"]["state"], "listening");
+        assert_eq!(
+            handle(&mut engine, r#"{"cmd":"takeAppRequests"}"#)["requests"],
+            json!([])
+        );
+        assert_eq!(
+            handle(&mut engine, r#"{"cmd":"appReply","request":1,"body":{}}"#)["delivered"],
+            false
+        );
+        assert_eq!(
+            handle(&mut engine, r#"{"cmd":"detach"}"#)["info"]["state"],
+            "listening"
+        );
+        handle(&mut engine, r#"{"cmd":"stop"}"#);
 
         let start = handle(&mut engine, r#"{"cmd":"start","hwnd":1}"#);
         assert_eq!(start["ok"], false);

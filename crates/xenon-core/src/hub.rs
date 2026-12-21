@@ -1,6 +1,6 @@
 use crate::nal;
-use crate::protocol::{AUDIO_PCM_S16LE, ServerMessage};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::protocol::{AUDIO_PCM_S16LE, ServerMessage, StreamSettings};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -96,7 +96,12 @@ struct HubState {
 #[derive(Default)]
 pub struct Hub {
     state: Mutex<HubState>,
+    settings: Mutex<StreamSettings>,
     keyframe_wanted: AtomicBool,
+    congested: AtomicBool,
+    paused: AtomicBool,
+    streaming: AtomicBool,
+    bitrate_kbps: AtomicU32,
     frames_sent: std::sync::atomic::AtomicU64,
 }
 
@@ -119,6 +124,11 @@ fn audio_format_message((sample_rate, channels): (u32, u8)) -> Outgoing {
 impl Hub {
     pub fn attach(&self, sender: SyncSender<Outgoing>) {
         let mut state = self.state.lock().unwrap();
+        if self.streaming() {
+            let _ = sender.try_send(Outgoing::Control(ServerMessage::StreamActive {
+                active: true,
+            }));
+        }
         if let Some(format) = state.video {
             let _ = sender.try_send(video_format_message(format));
         }
@@ -132,6 +142,62 @@ impl Hub {
 
     pub fn detach(&self) {
         self.state.lock().unwrap().subscriber = None;
+        *self.settings.lock().unwrap() = StreamSettings::default();
+        self.paused.store(false, Ordering::Release);
+    }
+
+    pub fn streaming(&self) -> bool {
+        self.streaming.load(Ordering::Acquire)
+    }
+
+    /// Tells the subscriber video started or stopped. Stopping forgets the formats so the
+    /// next stream announces its own.
+    pub fn set_streaming(&self, streaming: bool) {
+        let mut state = self.state.lock().unwrap();
+        if self.streaming.swap(streaming, Ordering::AcqRel) == streaming {
+            return;
+        }
+        if !streaming {
+            state.video = None;
+            state.audio = None;
+            state.parameter_sets = None;
+        }
+        state.waiting_for_keyframe = true;
+        if let Some(sender) = &state.subscriber {
+            let _ = sender.try_send(Outgoing::Control(ServerMessage::StreamActive {
+                active: streaming,
+            }));
+        }
+    }
+
+    pub fn settings(&self) -> StreamSettings {
+        *self.settings.lock().unwrap()
+    }
+
+    pub fn set_settings(&self, settings: StreamSettings) {
+        *self.settings.lock().unwrap() = settings;
+    }
+
+    /// True once after the subscriber's queue overflowed.
+    pub fn take_congestion(&self) -> bool {
+        self.congested.swap(false, Ordering::AcqRel)
+    }
+
+    /// While paused nothing is published; resuming restarts from a keyframe.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+        if !paused {
+            self.state.lock().unwrap().waiting_for_keyframe = true;
+            self.request_keyframe();
+        }
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps.load(Ordering::Relaxed)
+    }
+
+    pub fn set_bitrate_kbps(&self, kbps: u32) {
+        self.bitrate_kbps.store(kbps, Ordering::Relaxed);
     }
 
     pub fn has_subscriber(&self) -> bool {
@@ -190,6 +256,9 @@ impl Hub {
         let Some(sender) = state.subscriber.clone() else {
             return;
         };
+        if self.paused.load(Ordering::Acquire) {
+            return;
+        }
         if state.waiting_for_keyframe && !keyframe {
             self.request_keyframe();
             return;
@@ -212,6 +281,7 @@ impl Hub {
             Err(TrySendError::Full(_)) => {
                 // Skip to the next keyframe so the client never decodes a broken reference.
                 state.waiting_for_keyframe = true;
+                self.congested.store(true, Ordering::Release);
                 self.request_keyframe();
             }
             Err(TrySendError::Disconnected(_)) => state.subscriber = None,
@@ -219,6 +289,9 @@ impl Hub {
     }
 
     pub fn publish_audio(&self, pts_us: u64, data: Vec<u8>) {
+        if self.paused.load(Ordering::Acquire) {
+            return;
+        }
         let state = self.state.lock().unwrap();
         if let Some(sender) = &state.subscriber {
             let _ = sender.try_send(Outgoing::Audio {
@@ -267,6 +340,10 @@ impl FramePump {
             next_due: now,
             last_keyframe: now,
         }
+    }
+
+    pub fn set_fps(&mut self, fps: u32) {
+        self.interval = Duration::from_secs(1) / fps.max(1);
     }
 
     pub fn wait_next(&mut self) -> Next {
@@ -368,6 +445,46 @@ mod tests {
         rx.try_recv().unwrap();
         hub.publish_video(2, P.to_vec());
         assert!(rx.try_recv().is_err());
+        assert!(hub.take_congestion(), "overflow is reported once");
+        assert!(!hub.take_congestion());
+    }
+
+    #[test]
+    fn paused_hub_publishes_nothing_and_resumes_with_a_keyframe() {
+        let hub = Hub::default();
+        let (tx, rx) = sync_channel(8);
+        hub.attach(tx);
+        hub.publish_video(0, IDR.to_vec());
+        assert!(matches!(rx.try_recv().unwrap(), Outgoing::Video { .. }));
+        hub.set_paused(true);
+        hub.take_keyframe_request();
+        hub.publish_video(1, P.to_vec());
+        hub.publish_audio(1, vec![0; 4]);
+        assert!(rx.try_recv().is_err());
+        hub.set_paused(false);
+        assert!(hub.take_keyframe_request());
+        hub.publish_video(2, P.to_vec());
+        assert!(rx.try_recv().is_err(), "waits for the keyframe");
+        hub.publish_video(3, IDR.to_vec());
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Outgoing::Video { keyframe: true, .. }
+        ));
+    }
+
+    #[test]
+    fn detach_resets_settings() {
+        let hub = Hub::default();
+        let (tx, _rx) = sync_channel(8);
+        hub.attach(tx);
+        hub.set_settings(StreamSettings {
+            bitrate_kbps: 5_000,
+            ..StreamSettings::default()
+        });
+        hub.set_paused(true);
+        hub.detach();
+        assert_eq!(hub.settings(), StreamSettings::default());
+        assert!(!hub.paused.load(Ordering::Acquire));
     }
 
     #[test]

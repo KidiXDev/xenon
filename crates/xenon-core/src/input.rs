@@ -50,6 +50,66 @@ pub fn typeable_text(text: &str, keys: KeyPolicy) -> Option<String> {
 
 pub type InputFactory = Box<dyn Fn() -> Box<dyn InputSink> + Send + Sync>;
 
+/// Where phone input goes: `attach` sets the target and `detach` clears it.
+#[derive(Default)]
+pub struct InputSlot {
+    generation: std::sync::atomic::AtomicU64,
+    factory: std::sync::Mutex<Option<InputFactory>>,
+}
+
+impl InputSlot {
+    pub fn set(&self, factory: Option<InputFactory>) {
+        *self.factory.lock().unwrap() = factory;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn open(&self) -> Option<Box<dyn InputSink>> {
+        self.factory
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|factory| factory())
+    }
+}
+
+/// A session's input, following the slot: held keys are released when the target changes.
+pub struct SessionInput {
+    slot: std::sync::Arc<InputSlot>,
+    generation: Option<u64>,
+    input: Option<TrackedInput>,
+}
+
+impl SessionInput {
+    pub fn new(slot: std::sync::Arc<InputSlot>) -> Self {
+        Self {
+            slot,
+            generation: None,
+            input: None,
+        }
+    }
+
+    pub fn current(&mut self) -> Option<&mut TrackedInput> {
+        let generation = self.slot.generation();
+        if self.generation != Some(generation) {
+            self.release();
+            self.generation = Some(generation);
+            self.input = self.slot.open().map(TrackedInput::new);
+        }
+        self.input.as_mut()
+    }
+
+    pub fn release(&mut self) {
+        if let Some(mut input) = self.input.take() {
+            input.release_all();
+        }
+    }
+}
+
 pub mod vk {
     pub const BACK: u16 = 0x08;
     pub const TAB: u16 = 0x09;

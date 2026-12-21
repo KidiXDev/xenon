@@ -5,7 +5,8 @@ use libxe54::hub::{Hub, VideoFormat};
 use libxe54::input::{InputEvent, InputFactory, InputSink};
 use libxe54::pairing::MAX_FAILURES;
 use libxe54::protocol::{
-    self, ClientMessage, MouseButton, PointerAction, RejectReason, ServerMessage,
+    self, ClientMessage, MouseButton, PointerAction, RejectReason, ServerMessage, StreamSettings,
+    features,
 };
 use libxe54::store::Identity;
 use std::net::SocketAddr;
@@ -22,6 +23,8 @@ const P: &[u8] = &[0, 0, 0, 1, 0x41, 5];
 #[derive(Clone, Default)]
 struct FakeBackend {
     events: Arc<Mutex<Vec<InputEvent>>>,
+    texts: Arc<Mutex<Vec<String>>>,
+    hub: Arc<Mutex<Option<Arc<Hub>>>>,
 }
 
 struct FakePipeline {
@@ -42,11 +45,15 @@ impl Pipeline for FakePipeline {
     }
 }
 
-struct Recorder(Arc<Mutex<Vec<InputEvent>>>);
+struct Recorder(Arc<Mutex<Vec<InputEvent>>>, Arc<Mutex<Vec<String>>>);
 
 impl InputSink for Recorder {
     fn inject(&mut self, event: InputEvent) {
         self.0.lock().unwrap().push(event);
+    }
+
+    fn text(&mut self, text: &str) {
+        self.1.lock().unwrap().push(text.into());
     }
 }
 
@@ -63,6 +70,7 @@ impl Backend for FakeBackend {
             fps: config.fps,
         });
         hub.set_audio_format(48_000, 2);
+        *self.hub.lock().unwrap() = Some(hub.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let stop = stop.clone();
@@ -83,8 +91,8 @@ impl Backend for FakeBackend {
     }
 
     fn input_factory(&self, _target: Target, _config: &StreamConfig) -> InputFactory {
-        let events = self.events.clone();
-        Box::new(move || Box::new(Recorder(events.clone())))
+        let (events, texts) = (self.events.clone(), self.texts.clone());
+        Box::new(move || Box::new(Recorder(events.clone(), texts.clone())))
     }
 }
 
@@ -99,6 +107,8 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 struct Phone {
     identity: Identity,
     pinned: Option<String>,
+    version: u16,
+    features: u32,
 }
 
 impl Phone {
@@ -106,6 +116,23 @@ impl Phone {
         Self {
             identity: Identity::generate("phone").unwrap(),
             pinned: None,
+            version: protocol::PROTOCOL_VERSION,
+            features: !features::APP_CHANNEL,
+        }
+    }
+
+    fn companion() -> Self {
+        Self {
+            features: u32::MAX,
+            ..Self::new()
+        }
+    }
+
+    fn old() -> Self {
+        Self {
+            version: 2,
+            features: 0,
+            ..Self::new()
         }
     }
 
@@ -119,6 +146,8 @@ impl Phone {
                 device_name: "Test phone".into(),
                 screen: (2400, 1080),
                 timeout: Duration::from_secs(5),
+                version: self.version,
+                features: self.features,
             },
             move |_| pin,
         )
@@ -183,6 +212,32 @@ fn system_key_combos_need_opt_in() {
             key(0x12, false)
         ]
     );
+}
+
+#[test]
+fn text_needs_the_feature_and_the_keyboard() {
+    let text = || ClientMessage::Text {
+        text: "ユキ\u{1b}".into(),
+    };
+    let run = |config: &str, phone: Phone| {
+        let backend = FakeBackend::default();
+        let texts = backend.texts.clone();
+        let mut engine = Engine::with_backend(Arc::new(backend), EngineOptions::default()).unwrap();
+        engine.start(Target::Monitor(0), Some(config)).unwrap();
+        let port = engine.info()["port"].as_u64().unwrap() as u16;
+        let pin = engine.start_pairing(None);
+        let mut session = phone
+            .connect(SocketAddr::from(([127, 0, 0, 1], port)), Some(&pin))
+            .unwrap();
+        session.send(&text()).unwrap();
+        sync(&mut session);
+        texts.lock().unwrap().clone()
+    };
+    let open = r#"{"bind":"127.0.0.1","port":0,"discovery":false}"#;
+    assert_eq!(run(open, Phone::new()), ["ユキ"]);
+    assert!(run(open, Phone::old()).is_empty());
+    let locked = r#"{"bind":"127.0.0.1","port":0,"discovery":false,"allowKeyboard":false}"#;
+    assert!(run(locked, Phone::new()).is_empty());
 }
 
 #[test]
@@ -396,4 +451,333 @@ fn port_in_use_is_reported() {
     let error = engine.start(Target::Hwnd(1), Some(&config)).unwrap_err();
     assert!(error.contains("could not listen"), "{error}");
     assert_eq!(engine.state(), EngineState::Idle);
+}
+
+fn next_keyframe(session: &mut Session) {
+    loop {
+        if let ServerMessage::VideoFrame { flags, .. } = session.receive().unwrap()
+            && flags & protocol::VIDEO_FLAG_KEYFRAME != 0
+        {
+            return;
+        }
+    }
+}
+
+#[test]
+fn version_2_clients_still_stream_and_version_3_negotiates_features() {
+    let (mut engine, address) = start_engine(FakeBackend::default(), None);
+    let mut old = Phone::old();
+    let pin = engine.start_pairing(None);
+    let mut session = old.connect(address, Some(&pin)).expect("v2 pairs");
+    assert_eq!(session.features, 0);
+    next_keyframe(&mut session);
+    old.pinned = Some(session.engine_fingerprint.clone());
+    drop(session);
+    wait_until(|| engine.state() == EngineState::Waiting);
+
+    let mut phone = Phone::new();
+    let pin = engine.start_pairing(None);
+    let mut session = phone.connect(address, Some(&pin)).expect("v3 pairs");
+    assert_eq!(
+        session.features,
+        features::STREAM_SETTINGS | features::PROBE | features::TEXT_INPUT
+    );
+    next_keyframe(&mut session);
+    phone.pinned = Some(session.engine_fingerprint.clone());
+    drop(session);
+    wait_until(|| engine.state() == EngineState::Waiting);
+
+    let mut future = Phone::new();
+    future.version = protocol::PROTOCOL_VERSION + 1;
+    let pin = engine.start_pairing(None);
+    assert_eq!(
+        rejected(future.connect(address, Some(&pin))),
+        RejectReason::UnsupportedVersion
+    );
+}
+
+#[test]
+fn stream_settings_reach_the_hub_and_reset_on_disconnect() {
+    let backend = FakeBackend::default();
+    let hub = backend.hub.clone();
+    let (mut engine, address) = start_engine(backend, None);
+    let hub = hub.lock().unwrap().clone().unwrap();
+    let settings = StreamSettings {
+        max_width: 1280,
+        max_height: 720,
+        fps: 30,
+        bitrate_kbps: 6_000,
+        adaptive: true,
+    };
+
+    let pin = engine.start_pairing(None);
+    let mut old = Phone::old().connect(address, Some(&pin)).unwrap();
+    old.send(&ClientMessage::StreamSettings(settings)).unwrap();
+    old.send(&ClientMessage::Ping { client_time: 1 }).unwrap();
+    while !matches!(old.receive().unwrap(), ServerMessage::Pong { .. }) {}
+    assert_eq!(
+        hub.settings(),
+        StreamSettings::default(),
+        "v2 clients can't set it"
+    );
+    drop(old);
+    wait_until(|| engine.state() == EngineState::Waiting);
+
+    assert_eq!(engine.info()["bitrateKbps"], 12_000);
+    let pin = engine.start_pairing(None);
+    let mut session = Phone::new().connect(address, Some(&pin)).unwrap();
+    session
+        .send(&ClientMessage::StreamSettings(settings))
+        .unwrap();
+    wait_until(|| hub.settings() == settings);
+    hub.set_bitrate_kbps(4_500);
+    assert_eq!(
+        engine.info()["bitrateKbps"],
+        4_500,
+        "reports the effective bitrate"
+    );
+    drop(session);
+    wait_until(|| hub.settings() == StreamSettings::default());
+}
+
+#[test]
+fn probe_sends_the_requested_bytes_once_per_cooldown_then_a_keyframe() {
+    let (mut engine, address) = start_engine(FakeBackend::default(), None);
+    let pin = engine.start_pairing(None);
+    let mut session = Phone::new().connect(address, Some(&pin)).unwrap();
+    next_keyframe(&mut session);
+
+    let bytes = 3 * protocol::PROBE_CHUNK as u32 + 100;
+    session.send(&ClientMessage::Probe { bytes }).unwrap();
+    session.send(&ClientMessage::Probe { bytes }).unwrap();
+    let mut received = 0;
+    let done = loop {
+        match session.receive().unwrap() {
+            ServerMessage::ProbeData { data } => received += data.len(),
+            ServerMessage::ProbeDone { bytes_sent, .. } => break bytes_sent,
+            _ => {}
+        }
+    };
+    assert_eq!(received, bytes as usize);
+    assert_eq!(done, bytes);
+    next_keyframe(&mut session);
+
+    session
+        .send(&ClientMessage::Ping { client_time: 9 })
+        .unwrap();
+    loop {
+        match session.receive().unwrap() {
+            ServerMessage::ProbeData { .. } | ServerMessage::ProbeDone { .. } => {
+                panic!("the second probe inside the cooldown must be ignored")
+            }
+            ServerMessage::Pong { client_time: 9, .. } => break,
+            _ => {}
+        }
+    }
+}
+
+fn listening_engine(backend: FakeBackend) -> (Engine, SocketAddr) {
+    let mut engine = Engine::with_backend(Arc::new(backend), EngineOptions::default()).unwrap();
+    engine
+        .listen(Some(r#"{"bind":"127.0.0.1","port":0,"discovery":false}"#))
+        .unwrap();
+    let port = engine.info()["port"].as_u64().unwrap() as u16;
+    (engine, SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+fn next_where<T>(session: &mut Session, mut pick: impl FnMut(ServerMessage) -> Option<T>) -> T {
+    for _ in 0..500 {
+        if let Some(found) = pick(session.receive().unwrap()) {
+            return found;
+        }
+    }
+    panic!("message never arrived");
+}
+
+fn app_reply(session: &mut Session, id: u32) -> serde_json::Value {
+    let mut body = Vec::new();
+    loop {
+        let (more, chunk) = next_where(session, |message| match message {
+            ServerMessage::AppReply {
+                id: reply,
+                more,
+                chunk,
+            } if reply == id => Some((more, chunk)),
+            _ => None,
+        });
+        body.extend(chunk);
+        if !more {
+            return serde_json::from_slice(&body).unwrap();
+        }
+    }
+}
+
+fn sync(session: &mut Session) {
+    session
+        .send(&ClientMessage::Ping { client_time: 9 })
+        .unwrap();
+    next_where(session, |message| {
+        matches!(message, ServerMessage::Pong { client_time: 9, .. }).then_some(())
+    });
+}
+
+fn tap() -> ClientMessage {
+    ClientMessage::Pointer {
+        action: PointerAction::Down,
+        button: MouseButton::Left,
+        x: 0.5,
+        y: 0.5,
+    }
+}
+
+#[test]
+fn companion_stays_connected_across_attach_and_detach() {
+    let backend = FakeBackend::default();
+    let events = backend.events.clone();
+    let (mut engine, address) = listening_engine(backend);
+    assert_eq!(engine.state(), EngineState::Listening);
+    let pin = engine.start_pairing(None);
+    let mut session = Phone::companion().connect(address, Some(&pin)).unwrap();
+    assert_ne!(session.features & features::APP_CHANNEL, 0);
+
+    session
+        .send(&ClientMessage::AppRequest {
+            id: 1,
+            body: br#"{"method":"library.list"}"#.to_vec(),
+        })
+        .unwrap();
+    let mut requests = Vec::new();
+    wait_until(|| {
+        requests.extend(engine.app().take_requests());
+        !requests.is_empty()
+    });
+    assert_eq!(requests[0].body["method"], "library.list");
+    assert_eq!(requests[0].client.len(), 64);
+    assert!(engine.app().reply(1, &serde_json::json!({ "items": [] })));
+    assert_eq!(app_reply(&mut session, 1)["items"], serde_json::json!([]));
+    assert!(
+        engine
+            .app()
+            .event(&serde_json::json!({ "event": "game-session" }))
+    );
+    next_where(&mut session, |message| match message {
+        ServerMessage::AppEvent { body } => Some(body),
+        _ => None,
+    });
+
+    session.send(&tap()).unwrap();
+    sync(&mut session);
+    assert!(events.lock().unwrap().is_empty(), "no target, no input");
+
+    for round in 0..2 {
+        engine.attach(Target::Hwnd(0x1234), None).unwrap();
+        assert_eq!(
+            session.receive().unwrap(),
+            ServerMessage::StreamActive { active: true },
+            "round {round}"
+        );
+        assert!(matches!(
+            session.receive().unwrap(),
+            ServerMessage::VideoFormat { width: 1280, .. }
+        ));
+        next_keyframe(&mut session);
+        session.send(&tap()).unwrap();
+        sync(&mut session);
+        assert_eq!(events.lock().unwrap().len(), 1, "round {round}");
+
+        engine.detach();
+        next_where(&mut session, |message| {
+            (message == ServerMessage::StreamActive { active: false }).then_some(())
+        });
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, InputEvent::MouseButton { down: false, .. })),
+            "held buttons are released on detach"
+        );
+        events.lock().unwrap().clear();
+        session.send(&tap()).unwrap();
+        sync(&mut session);
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "detached input is dropped"
+        );
+    }
+    assert_eq!(engine.state(), EngineState::Listening);
+    assert!(engine.info()["client"].is_object());
+}
+
+#[test]
+fn older_phones_only_stay_while_a_game_streams() {
+    let (mut engine, address) = listening_engine(FakeBackend::default());
+    let pin = engine.start_pairing(None);
+    let mut phone = Phone::old();
+    let mut session = phone.connect(address, Some(&pin)).unwrap();
+    phone.pinned = Some(session.engine_fingerprint.clone());
+    assert_eq!(
+        next_where(&mut session, |message| match message {
+            ServerMessage::Bye { reason } => Some(reason),
+            _ => None,
+        }),
+        "waiting for a game"
+    );
+
+    engine.attach(Target::Monitor(0), None).unwrap();
+    let mut session = phone.connect(address, None).unwrap();
+    next_keyframe(&mut session);
+    engine.detach();
+    assert_eq!(
+        next_where(&mut session, |message| match message {
+            ServerMessage::StreamActive { .. } => panic!("old phones never see StreamActive"),
+            ServerMessage::Bye { reason } => Some(reason),
+            _ => None,
+        }),
+        "stream stopped"
+    );
+}
+
+#[test]
+fn app_requests_past_the_cap_are_busy_and_big_replies_interleave_with_video() {
+    let (mut engine, address) = listening_engine(FakeBackend::default());
+    engine.attach(Target::Monitor(0), None).unwrap();
+    let pin = engine.start_pairing(None);
+    let mut session = Phone::companion().connect(address, Some(&pin)).unwrap();
+    next_keyframe(&mut session);
+
+    for id in 0..=16 {
+        session
+            .send(&ClientMessage::AppRequest {
+                id,
+                body: b"{}".to_vec(),
+            })
+            .unwrap();
+    }
+    assert_eq!(app_reply(&mut session, 16)["error"]["code"], "busy");
+    let mut requests = Vec::new();
+    wait_until(|| {
+        requests.extend(engine.app().take_requests());
+        requests.len() == 16
+    });
+
+    let big = serde_json::json!({ "page": "x".repeat(1 << 20) });
+    assert!(engine.app().reply(0, &big));
+    assert!(!engine.app().reply(99, &big), "unknown ids are dropped");
+    let mut chunks = 0;
+    let mut video_between = 0;
+    loop {
+        match session.receive().unwrap() {
+            ServerMessage::AppReply { id: 0, more, .. } => {
+                chunks += 1;
+                if !more {
+                    break;
+                }
+            }
+            ServerMessage::VideoFrame { .. } if chunks > 0 => video_between += 1,
+            _ => {}
+        }
+    }
+    assert!(chunks >= 16, "{chunks} chunks");
+    assert!(video_between > 0, "video kept flowing during the reply");
 }
