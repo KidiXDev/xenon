@@ -1,5 +1,5 @@
 use crate::protocol::{ClientMessage, MouseButton, PointerAction};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -300,6 +300,7 @@ pub fn from_message(message: &ClientMessage, keys: KeyPolicy) -> Option<InputEve
 
 pub const CLICK_SETTLE: Duration = Duration::from_millis(16);
 pub const CLICK_HOLD: Duration = Duration::from_millis(50);
+pub const KEY_HOLD: Duration = Duration::from_millis(50);
 
 pub trait Clock: Send {
     fn now(&self) -> Instant;
@@ -321,7 +322,7 @@ impl Clock for SystemClock {
 pub struct TrackedInput {
     sink: Box<dyn InputSink>,
     clock: Box<dyn Clock>,
-    keys: HashSet<u16>,
+    keys: HashMap<u16, Instant>,
     buttons: HashMap<MouseButton, Instant>,
     last_position: (f32, f32),
     last_move: Option<((f32, f32), Instant)>,
@@ -336,7 +337,7 @@ impl TrackedInput {
         Self {
             sink,
             clock,
-            keys: HashSet::new(),
+            keys: HashMap::new(),
             buttons: HashMap::new(),
             last_position: (0.5, 0.5),
             last_move: None,
@@ -358,12 +359,14 @@ impl TrackedInput {
     pub fn inject(&mut self, event: InputEvent) {
         match event {
             InputEvent::Key { vk, down: true } => {
-                self.keys.insert(vk);
+                let now = self.clock.now();
+                self.keys.entry(vk).or_insert(now);
             }
             InputEvent::Key { vk, down: false } => {
-                if !self.keys.remove(&vk) {
+                let Some(pressed_at) = self.keys.remove(&vk) else {
                     return;
-                }
+                };
+                self.wait_until(pressed_at + KEY_HOLD);
             }
             InputEvent::MouseButton {
                 button,
@@ -413,12 +416,16 @@ impl TrackedInput {
     pub fn combo(&mut self, keys: &[u16]) {
         let mut pressed: Vec<u16> = Vec::with_capacity(keys.len());
         for &vk in keys {
-            if !self.keys.contains(&vk) && !pressed.contains(&vk) {
+            if !self.keys.contains_key(&vk) && !pressed.contains(&vk) {
                 pressed.push(vk);
             }
         }
         for &vk in &pressed {
             self.sink.inject(InputEvent::Key { vk, down: true });
+        }
+        if !pressed.is_empty() {
+            let held_from = self.clock.now();
+            self.wait_until(held_from + KEY_HOLD);
         }
         for &vk in pressed.iter().rev() {
             self.sink.inject(InputEvent::Key { vk, down: false });
@@ -437,7 +444,7 @@ impl TrackedInput {
                 y,
             });
         }
-        let mut keys: Vec<_> = self.keys.drain().collect();
+        let mut keys: Vec<_> = self.keys.drain().map(|(vk, _)| vk).collect();
         keys.sort_unstable();
         for vk in keys {
             self.sink.inject(InputEvent::Key { vk, down: false });
@@ -654,6 +661,30 @@ mod tests {
         assert_eq!(events[0].1, start);
         assert_eq!(events[1].1 - events[0].1, CLICK_SETTLE);
         assert_eq!(events[2].1 - events[1].1, CLICK_HOLD);
+    }
+
+    #[test]
+    fn key_taps_and_combos_are_held() {
+        let (mut input, recorder, start) = paced();
+        let key = |vk, down| InputEvent::Key { vk, down };
+        input.inject(key(vk::ESCAPE, true));
+        input.inject(key(vk::ESCAPE, false));
+        input.combo(&[vk::CONTROL, 0x53]);
+        let events = recorder.0.lock().unwrap().clone();
+        assert_eq!(
+            events.iter().map(|(event, _)| *event).collect::<Vec<_>>(),
+            [
+                key(vk::ESCAPE, true),
+                key(vk::ESCAPE, false),
+                key(vk::CONTROL, true),
+                key(0x53, true),
+                key(0x53, false),
+                key(vk::CONTROL, false),
+            ]
+        );
+        assert_eq!(events[0].1, start);
+        assert_eq!(events[1].1 - events[0].1, KEY_HOLD);
+        assert_eq!(events[4].1 - events[3].1, KEY_HOLD);
     }
 
     #[test]
