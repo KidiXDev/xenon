@@ -1,5 +1,5 @@
 use crate::hub::{Hub, Outgoing};
-use crate::input::{self, InputFactory, TrackedInput};
+use crate::input::{self, InputFactory, KeyPolicy, TrackedInput};
 use crate::netpolicy;
 use crate::pairing::{PIN_DIGITS, PairingWindow, ServerPairing, WindowState};
 use crate::protocol::{
@@ -57,7 +57,7 @@ pub struct AuthState {
 #[derive(Clone)]
 pub struct ServerOptions {
     pub server_name: String,
-    pub allow_keyboard: bool,
+    pub keys: KeyPolicy,
 }
 
 struct Shared {
@@ -555,8 +555,13 @@ fn handle_message(
             .encode();
             protocol::write_frame(&mut connection.writer(), ty, &payload)?;
         }
+        ClientMessage::KeyCombo { keys } => {
+            if keys.iter().all(|key| shared.options.keys.allows(*key)) {
+                input.combo(&keys);
+            }
+        }
         other => {
-            if let Some(event) = input::from_message(&other, shared.options.allow_keyboard) {
+            if let Some(event) = input::from_message(&other, shared.options.keys) {
                 input.inject(event);
             }
         }

@@ -3,6 +3,7 @@ use std::io::{self, Read, Write};
 pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 pub const MAX_CLIENT_MESSAGE: usize = 4096;
+pub const MAX_COMBO_KEYS: usize = 8;
 pub const DISCOVERY_PROBE: &[u8] = b"XENON-DISCOVER";
 
 pub mod client_type {
@@ -15,6 +16,7 @@ pub mod client_type {
     pub const BYE: u8 = 0x07;
     pub const PAIR_REQUEST: u8 = 0x08;
     pub const PAIR_CONFIRM: u8 = 0x09;
+    pub const KEY_COMBO: u8 = 0x0A;
 }
 
 pub mod server_type {
@@ -89,6 +91,9 @@ pub enum ClientMessage {
     Key {
         vk: u16,
         down: bool,
+    },
+    KeyCombo {
+        keys: Vec<u16>,
     },
     RequestKeyframe,
     Ping {
@@ -394,6 +399,15 @@ impl ClientMessage {
                 vk: input.u16()?,
                 down: input.u8()? != 0,
             },
+            KEY_COMBO => {
+                let count = usize::from(input.u8()?);
+                if !(1..=MAX_COMBO_KEYS).contains(&count) {
+                    return Err(ProtocolError::BadValue("key count"));
+                }
+                Self::KeyCombo {
+                    keys: (0..count).map(|_| input.u16()).collect::<Result<_, _>>()?,
+                }
+            }
             REQUEST_KEYFRAME => Self::RequestKeyframe,
             PING => Self::Ping {
                 client_time: input.u64()?,
@@ -436,6 +450,14 @@ impl ClientMessage {
             Self::Key { vk, down } => {
                 out.u16(*vk).u8(u8::from(*down));
                 KEY
+            }
+            Self::KeyCombo { keys } => {
+                let keys = &keys[..keys.len().min(MAX_COMBO_KEYS)];
+                out.u8(keys.len() as u8);
+                keys.iter().for_each(|key| {
+                    out.u16(*key);
+                });
+                KEY_COMBO
             }
             Self::RequestKeyframe => REQUEST_KEYFRAME,
             Self::Ping { client_time } => {
@@ -619,6 +641,14 @@ mod tests {
             vk: 0x0D,
             down: true,
         });
+        round_trip_client(ClientMessage::KeyCombo {
+            keys: vec![0x11, 0x10, 0x1B],
+        });
+        for count in [0_u8, 9] {
+            let mut payload = vec![count];
+            payload.resize(1 + 2 * usize::from(count), 0);
+            assert!(ClientMessage::decode(client_type::KEY_COMBO, &payload).is_err());
+        }
         round_trip_client(ClientMessage::RequestKeyframe);
         round_trip_client(ClientMessage::Ping { client_time: 42 });
         round_trip_client(ClientMessage::Bye);

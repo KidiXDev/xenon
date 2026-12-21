@@ -37,23 +37,40 @@ pub mod vk {
     pub const RETURN: u16 = 0x0D;
     pub const SHIFT: u16 = 0x10;
     pub const CONTROL: u16 = 0x11;
+    pub const MENU: u16 = 0x12;
+    pub const PAUSE: u16 = 0x13;
+    pub const CAPITAL: u16 = 0x14;
     pub const ESCAPE: u16 = 0x1B;
     pub const SPACE: u16 = 0x20;
     pub const PRIOR: u16 = 0x21;
     pub const DOWN: u16 = 0x28;
+    pub const SNAPSHOT: u16 = 0x2C;
+    pub const INSERT: u16 = 0x2D;
     pub const DELETE: u16 = 0x2E;
     pub const DIGIT_0: u16 = 0x30;
     pub const DIGIT_9: u16 = 0x39;
     pub const KEY_A: u16 = 0x41;
     pub const KEY_Z: u16 = 0x5A;
+    pub const LWIN: u16 = 0x5B;
+    pub const APPS: u16 = 0x5D;
+    pub const NUMPAD0: u16 = 0x60;
+    pub const DIVIDE: u16 = 0x6F;
     pub const F1: u16 = 0x70;
-    pub const F12: u16 = 0x7B;
+    pub const F24: u16 = 0x87;
+    pub const NUMLOCK: u16 = 0x90;
+    pub const SCROLL: u16 = 0x91;
     pub const LSHIFT: u16 = 0xA0;
     pub const RCONTROL: u16 = 0xA3;
+    pub const LMENU: u16 = 0xA4;
+    pub const RMENU: u16 = 0xA5;
+    pub const OEM_1: u16 = 0xBA;
+    pub const OEM_3: u16 = 0xC0;
+    pub const OEM_4: u16 = 0xDB;
+    pub const OEM_8: u16 = 0xDF;
+    pub const OEM_102: u16 = 0xE2;
 }
 
-// Windows, Alt and menu keys stay blocked so a client can't leave the target app.
-pub fn is_allowed_key(key: u16) -> bool {
+pub fn is_standard_key(key: u16) -> bool {
     use vk::*;
     matches!(
         key,
@@ -61,18 +78,44 @@ pub fn is_allowed_key(key: u16) -> bool {
             | RETURN
             | SHIFT
             | CONTROL
+            | PAUSE
+            | CAPITAL
             | ESCAPE
             | SPACE
             | PRIOR..=DOWN
+            | INSERT
             | DELETE
             | DIGIT_0..=DIGIT_9
             | KEY_A..=KEY_Z
-            | F1..=F12
+            | NUMPAD0..=DIVIDE
+            | F1..=F24
+            | NUMLOCK
+            | SCROLL
             | LSHIFT..=RCONTROL
+            | OEM_1..=OEM_3
+            | OEM_4..=OEM_8
+            | OEM_102
     )
 }
 
-pub fn from_message(message: &ClientMessage, allow_keyboard: bool) -> Option<InputEvent> {
+pub fn is_system_key(key: u16) -> bool {
+    use vk::*;
+    matches!(key, MENU | LMENU | RMENU | LWIN..=APPS | SNAPSHOT)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyPolicy {
+    pub keyboard: bool,
+    pub system_keys: bool,
+}
+
+impl KeyPolicy {
+    pub fn allows(self, key: u16) -> bool {
+        self.keyboard && (is_standard_key(key) || (self.system_keys && is_system_key(key)))
+    }
+}
+
+pub fn from_message(message: &ClientMessage, keys: KeyPolicy) -> Option<InputEvent> {
     match *message {
         ClientMessage::Pointer {
             action: PointerAction::Move,
@@ -92,9 +135,7 @@ pub fn from_message(message: &ClientMessage, allow_keyboard: bool) -> Option<Inp
             y,
         }),
         ClientMessage::Scroll { dx, dy, x, y } => Some(InputEvent::Scroll { dx, dy, x, y }),
-        ClientMessage::Key { vk, down } if allow_keyboard && is_allowed_key(vk) => {
-            Some(InputEvent::Key { vk, down })
-        }
+        ClientMessage::Key { vk, down } if keys.allows(vk) => Some(InputEvent::Key { vk, down }),
         _ => None,
     }
 }
@@ -141,6 +182,21 @@ impl TrackedInput {
         self.sink.inject(event);
     }
 
+    pub fn combo(&mut self, keys: &[u16]) {
+        let mut pressed: Vec<u16> = Vec::with_capacity(keys.len());
+        for &vk in keys {
+            if !self.keys.contains(&vk) && !pressed.contains(&vk) {
+                pressed.push(vk);
+            }
+        }
+        for &vk in &pressed {
+            self.sink.inject(InputEvent::Key { vk, down: true });
+        }
+        for &vk in pressed.iter().rev() {
+            self.sink.inject(InputEvent::Key { vk, down: false });
+        }
+    }
+
     pub fn release_all(&mut self) {
         let (x, y) = self.last_position;
         let mut buttons: Vec<_> = self.buttons.drain().collect();
@@ -182,24 +238,67 @@ mod tests {
     }
 
     #[test]
-    fn key_whitelist() {
-        assert!(is_allowed_key(0x0D));
-        assert!(is_allowed_key(0x11));
-        assert!(is_allowed_key(0x41));
-        assert!(!is_allowed_key(0x5B)); // left Windows
-        assert!(!is_allowed_key(0x12)); // Alt
-        assert!(!is_allowed_key(0x2C)); // Print Screen
-        let blocked = ClientMessage::Key {
-            vk: 0x5B,
+    fn key_policy() {
+        let standard = KeyPolicy {
+            keyboard: true,
+            system_keys: false,
+        };
+        let system = KeyPolicy {
+            system_keys: true,
+            ..standard
+        };
+        let off = KeyPolicy {
+            keyboard: false,
+            system_keys: true,
+        };
+        for key in [
+            vk::RETURN,
+            vk::CONTROL,
+            vk::KEY_A,
+            vk::NUMPAD0,
+            vk::OEM_1,
+            vk::F24,
+        ] {
+            assert!(standard.allows(key) && system.allows(key) && !off.allows(key));
+        }
+        for key in [vk::MENU, vk::LWIN, vk::APPS, vk::RMENU, vk::SNAPSHOT] {
+            assert!(!standard.allows(key) && system.allows(key) && !off.allows(key));
+        }
+        assert!(!system.allows(0x5F));
+        assert!(!system.allows(0xAD));
+
+        let win = ClientMessage::Key {
+            vk: vk::LWIN,
             down: true,
         };
-        assert_eq!(from_message(&blocked, true), None);
-        let enter = ClientMessage::Key {
-            vk: 0x0D,
+        assert_eq!(from_message(&win, standard), None);
+        assert!(from_message(&win, system).is_some());
+    }
+
+    #[test]
+    fn combo_presses_in_order_and_releases_in_reverse() {
+        let recorder = Recorder::default();
+        let mut input = TrackedInput::new(Box::new(recorder.clone()));
+        input.inject(InputEvent::Key {
+            vk: vk::CONTROL,
             down: true,
-        };
-        assert_eq!(from_message(&enter, false), None);
-        assert!(from_message(&enter, true).is_some());
+        });
+        input.combo(&[vk::CONTROL, vk::SHIFT, vk::ESCAPE, vk::SHIFT]);
+        let key = |vk, down| InputEvent::Key { vk, down };
+        assert_eq!(
+            recorder.0.lock().unwrap()[1..],
+            [
+                key(vk::SHIFT, true),
+                key(vk::ESCAPE, true),
+                key(vk::ESCAPE, false),
+                key(vk::SHIFT, false),
+            ]
+        );
+        drop(input);
+        assert_eq!(
+            recorder.0.lock().unwrap().last(),
+            Some(&key(vk::CONTROL, false))
+        );
     }
 
     #[test]

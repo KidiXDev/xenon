@@ -19,7 +19,7 @@ to be installed.
   Quick Sync when available, with the Windows software encoder as fallback.
   Low-latency CBR, on-demand keyframes, idle when the picture is static.
 - **Audio**: WASAPI loopback of the system mix, streamed as PCM.
-- **Input**: taps, drags, scrolling and a restricted key set, mapped onto the
+- **Input**: taps, drags, scrolling, keys and key combos from an allow-list, mapped onto the
   target window or monitor via `SendInput` (or `PostMessage` for windows).
 - **Secure by default**: TLS 1.3, PIN pairing, certificate pinning and
   local-network-only access, with no option to weaken them.
@@ -54,7 +54,7 @@ to be installed.
 | Key theft | The engine's private key is sealed with DPAPI for the current Windows user. |
 | Local control | The control channel is the process's inherited pipes. No port or named pipe is exposed. |
 | Resource exhaustion | Client messages are capped at 4 KiB, concurrent handshakes are limited, every stage has a timeout and discovery replies are rate-limited. |
-| Hostile input | System keys (Windows, Alt, Menu) are blocked and pointer input is clamped to the target window or monitor. |
+| Hostile input | System keys (Windows, Alt, Menu, Print Screen) are blocked unless the host app enables `allowSystemKeys`, and pointer input is clamped to the target window or monitor. |
 
 ## Getting started
 

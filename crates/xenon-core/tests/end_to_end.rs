@@ -149,6 +149,43 @@ fn start_engine(
 }
 
 #[test]
+fn system_key_combos_need_opt_in() {
+    let backend = FakeBackend::default();
+    let events = backend.events.clone();
+    let mut engine = Engine::with_backend(Arc::new(backend), EngineOptions::default()).unwrap();
+    engine
+        .start(
+            Target::Monitor(0),
+            Some(r#"{"bind":"127.0.0.1","port":0,"discovery":false,"allowSystemKeys":true}"#),
+        )
+        .unwrap();
+    let port = engine.info()["port"].as_u64().unwrap() as u16;
+    let pin = engine.start_pairing(None);
+    let mut session = Phone::new()
+        .connect(SocketAddr::from(([127, 0, 0, 1], port)), Some(&pin))
+        .unwrap();
+    session
+        .send(&ClientMessage::KeyCombo {
+            keys: vec![0x12, 0x09],
+        })
+        .unwrap();
+    session
+        .send(&ClientMessage::Ping { client_time: 1 })
+        .unwrap();
+    while !matches!(session.receive().unwrap(), ServerMessage::Pong { .. }) {}
+    let key = |vk, down| InputEvent::Key { vk, down };
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            key(0x12, true),
+            key(0x09, true),
+            key(0x09, false),
+            key(0x12, false)
+        ]
+    );
+}
+
+#[test]
 fn pairs_with_pin_streams_and_resumes() {
     let backend = FakeBackend::default();
     let events = backend.events.clone();
@@ -222,6 +259,9 @@ fn pairs_with_pin_streams_and_resumes() {
             vk: 0x5B,
             down: true,
         }, // Windows key: blocked
+        ClientMessage::KeyCombo {
+            keys: vec![0x12, 0x09],
+        },
         ClientMessage::Key {
             vk: 0x11,
             down: true,

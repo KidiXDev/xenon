@@ -22,6 +22,7 @@ pub struct StreamConfig {
     pub discovery: bool,
     pub audio: bool,
     pub allow_keyboard: bool,
+    pub allow_system_keys: bool,
     pub input_mode: InputMode,
     pub hardware_encoder: bool,
 }
@@ -38,6 +39,7 @@ impl Default for StreamConfig {
             discovery: true,
             audio: true,
             allow_keyboard: true,
+            allow_system_keys: false,
             input_mode: InputMode::SendInput,
             hardware_encoder: true,
         }

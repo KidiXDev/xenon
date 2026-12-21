@@ -262,8 +262,13 @@ fn scan_code(vk: u16) -> u32 {
 }
 
 fn is_extended(key: u16) -> bool {
-    use crate::input::vk::{DELETE, DOWN, PRIOR, RCONTROL};
-    matches!(key, PRIOR..=DOWN | DELETE | RCONTROL)
+    use crate::input::vk::{
+        APPS, DELETE, DIVIDE, DOWN, INSERT, LWIN, NUMLOCK, PRIOR, RCONTROL, RMENU, SNAPSHOT,
+    };
+    matches!(
+        key,
+        PRIOR..=DOWN | SNAPSHOT | INSERT | DELETE | LWIN..=APPS | DIVIDE | NUMLOCK | RCONTROL | RMENU
+    )
 }
 
 impl InputSink for WindowsInput {

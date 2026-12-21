@@ -1,7 +1,7 @@
 use crate::config::StreamConfig;
 use crate::discovery::{self, Discovery};
 use crate::hub::Hub;
-use crate::input::InputFactory;
+use crate::input::{InputFactory, KeyPolicy};
 use crate::pairing::{self, PairingWindow, WindowState};
 use crate::server::{AuthState, Server, ServerOptions, ServerStatus};
 use crate::store::{PairedDevice, Store};
@@ -166,7 +166,10 @@ impl Engine {
             status.clone(),
             ServerOptions {
                 server_name: config.server_name.clone(),
-                allow_keyboard: config.allow_keyboard,
+                keys: KeyPolicy {
+                    keyboard: config.allow_keyboard,
+                    system_keys: config.allow_system_keys,
+                },
             },
         );
         let server = match server {
