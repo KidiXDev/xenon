@@ -27,6 +27,25 @@ pub enum InputEvent {
 
 pub trait InputSink: Send {
     fn inject(&mut self, event: InputEvent);
+
+    /// Types characters without key codes, so they can't form shortcuts with held keys.
+    fn text(&mut self, _text: &str) {}
+}
+
+pub const MAX_TEXT_CHARS: usize = 256;
+
+/// The text a phone may type: no control characters, at most 256 characters, and only when
+/// keyboard input is allowed.
+pub fn typeable_text(text: &str, keys: KeyPolicy) -> Option<String> {
+    if !keys.keyboard {
+        return None;
+    }
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TEXT_CHARS)
+        .collect();
+    (!text.is_empty()).then_some(text)
 }
 
 pub type InputFactory = Box<dyn Fn() -> Box<dyn InputSink> + Send + Sync>;
@@ -182,6 +201,10 @@ impl TrackedInput {
         self.sink.inject(event);
     }
 
+    pub fn text(&mut self, text: &str) {
+        self.sink.text(text);
+    }
+
     pub fn combo(&mut self, keys: &[u16]) {
         let mut pressed: Vec<u16> = Vec::with_capacity(keys.len());
         for &vk in keys {
@@ -235,6 +258,29 @@ mod tests {
         fn inject(&mut self, event: InputEvent) {
             self.0.lock().unwrap().push(event);
         }
+    }
+
+    #[test]
+    fn typeable_text_drops_controls_and_caps_length() {
+        let keys = KeyPolicy {
+            keyboard: true,
+            system_keys: false,
+        };
+        assert_eq!(
+            typeable_text("ユ\tキ\u{1b}!\u{7f}", keys).as_deref(),
+            Some("ユキ!")
+        );
+        assert_eq!(typeable_text("\n\r", keys), None);
+        let long = "あ".repeat(MAX_TEXT_CHARS + 10);
+        assert_eq!(
+            typeable_text(&long, keys).unwrap().chars().count(),
+            MAX_TEXT_CHARS
+        );
+        let no_keyboard = KeyPolicy {
+            keyboard: false,
+            system_keys: false,
+        };
+        assert_eq!(typeable_text("abc", no_keyboard), None);
     }
 
     #[test]
