@@ -1,0 +1,23 @@
+[package]
+name = "xenon-host"
+description = "Xenon sidecar process: loads libxe54.dll and serves the JSON control API over stdio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "xenon-host"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+libloading = "0.8"
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_System_LibraryLoader"]
+
+[dev-dependencies]
+xenon-core = { path = "../xenon-core" }
