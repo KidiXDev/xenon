@@ -22,8 +22,8 @@ to be installed.
   Low-latency CBR, on-demand keyframes, idle when the picture is static.
 - **Audio**: WASAPI loopback of the system mix, streamed as PCM.
 - **Input**: taps, drags, scrolling, keys and key combos from an allow-list, mapped onto the
-  target window or monitor via `SendInput` (or `PostMessage` for windows). Clicks are
-  paced so games that read the mouse once per frame register them.
+  target window or monitor via `SendInput` (or `PostMessage` for windows). Clicks and key
+  taps are paced so games that read input once per frame register them.
 - **Secure by default**: TLS 1.3, PIN pairing, certificate pinning and
   local-network-only access, with no option to weaken them.
 - **Process isolation**: the engine runs in its own process controlled over
