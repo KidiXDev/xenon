@@ -54,8 +54,9 @@ impl WindowsInput {
     }
 
     fn focus(&mut self) {
-        let Some(Source::Window(raw)) = self.source else {
-            return;
+        let raw = match self.source {
+            Some(Source::Window(raw) | Source::Scaled { game: raw, .. }) => raw,
+            _ => return,
         };
         let target = window::hwnd(raw);
         if unsafe { GetForegroundWindow() } == target {
