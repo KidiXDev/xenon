@@ -162,6 +162,7 @@ impl WindowsInput {
                 Self::send(&[movement, Self::mouse(0, 0, 0, flags)]);
             }
             InputEvent::Scroll { dx, dy, x, y } => {
+                self.focus();
                 let Some(movement) = self.move_input(x, y) else {
                     return;
                 };
